@@ -19,6 +19,8 @@ import java.util.UUID
 object Core {
     const val TUNNEL_ID = 1
     private const val GAME_PING_SWITCH_MS = 130.0
+    private const val HIGH_PING_RESCUE_MS = 200.0
+    private const val PING_RESCUE_COOLDOWN_MS = 180_000L
 
     lateinit var appContext: Context
         private set
@@ -74,6 +76,7 @@ object Core {
     private var desiredConnected = false
 
     private var reconnectAttempts = 0
+    private var lastPingRescueAt = 0L
 
     @Volatile
     private var activeModel: TunnelModel? = null
@@ -210,13 +213,41 @@ object Core {
             }
         }
         // Живой игровой пинг: обновляется только при здоровом туннеле.
+        // При устойчиво высоком пинге через UDP WARP один раз в 3 минуты
+        // пробуем переподобрать маршрут (и при необходимости уйти в MASQUE).
         scope.launch {
+            var highStreak = 0
             while (true) {
                 val healthy = _vpnState.value is Tunnel.State.Up.Healthy && !_busy.value
                 if (healthy) {
-                    measureGamePing()?.let { _livePing.value = it }
+                    val ping = measureGamePing()
+                    if (ping != null) _livePing.value = ping
+                    val ms = ping?.takeIf { it.ok }?.avgMs
+                    val masqueActive = masqueOwned ||
+                        _activeName.value?.startsWith("WARP MASQUE") == true
+                    val now = System.currentTimeMillis()
+                    val canRescue = desiredConnected && !masqueActive &&
+                        !autoHandlingNetwork && !_busy.value &&
+                        now - lastPingRescueAt > PING_RESCUE_COOLDOWN_MS
+                    if (ms != null && ms > HIGH_PING_RESCUE_MS) {
+                        highStreak++
+                        if (highStreak >= 3 && canRescue) {
+                            highStreak = 0
+                            lastPingRescueAt = now
+                            autoHandlingNetwork = true
+                            try {
+                                postNotice("Высокий пинг (${"%.0f".format(ms)} мс) — переподбираю маршрут…")
+                                recoverTunnel()
+                            } finally {
+                                autoHandlingNetwork = false
+                            }
+                        }
+                    } else {
+                        highStreak = 0
+                    }
                     delay(5_000)
                 } else {
+                    highStreak = 0
                     if (_livePing.value != null) _livePing.value = null
                     delay(2_000)
                 }
