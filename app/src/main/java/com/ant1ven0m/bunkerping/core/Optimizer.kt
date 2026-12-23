@@ -134,9 +134,11 @@ object Optimizer {
         // для игры: измеряем TCP 443 до эндпоинтов и запоминаем предпочтение HTTP/3,
         // когда UDP в сети работает.
         val masquePlan = if (isWarp) {
+            // HTTP/3 (QUIC поверх UDP 443) имеет смысл, только когда UDP в сети
+            // действительно открыт хотя бы на нескольких эндпоинтах. Если ответил
+            // один адрес из сотни, надёжнее сразу идти HTTP/2 поверх TCP 443.
             buildMasquePlan(
-                account = account,
-                preferHttp3 = candidates.any { it.rtt.ok },
+                preferHttp3 = candidates.count { it.rtt.ok } >= 3,
                 onProgress = onProgress,
             )
         } else {
@@ -168,18 +170,17 @@ object Optimizer {
         )
     }
 
-    /** Эндпоинты, которые стоит проверить для HTTP/2 (TCP 443). */
-    internal fun masqueH2Candidates(account: MasqueAccount?): List<String> = buildList {
-        add(DEFAULT_MASQUE_H2)
-        account?.endpointV4?.trim()?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotBlank() }?.let(::add)
-    }.distinct()
+    /**
+     * Эндпоинт для HTTP/2. Маскировочный SNI (под российский сайт) принимает
+     * только 162.159.198.2; 162.159.198.1 отвечает лишь на официальный SNI.
+     */
+    internal fun masqueH2Candidates(): List<String> = listOf(DEFAULT_MASQUE_H2)
 
     private suspend fun buildMasquePlan(
-        account: MasqueAccount?,
         preferHttp3: Boolean,
         onProgress: (String) -> Unit,
     ): MasquePlan {
-        val hosts = masqueH2Candidates(account)
+        val hosts = masqueH2Candidates()
         onProgress("Автоподбор MASQUE (TCP 443): ${hosts.joinToString(", ")}…")
         val measured = hosts.map { host ->
             host to NetworkTester.testTcpHost(host, 443, 3)

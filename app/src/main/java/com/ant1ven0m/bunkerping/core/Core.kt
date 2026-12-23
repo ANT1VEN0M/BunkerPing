@@ -408,7 +408,9 @@ object Core {
             }
             val healthy = awaitHealthy(if (hasWorkingProbe) 3500 else 2800)
             if (healthy) {
+                val baseName = config.name.substringBefore(" · ").ifBlank { "WARP auto" }
                 val updated = config.copy(
+                    name = if (config.source == "auto") "$baseName · $endpoint" else config.name,
                     raw = raw,
                     endpoint = endpoint,
                     kind = ConfigTools.configKind(raw),
@@ -458,6 +460,10 @@ object Core {
             store.saveMasqueAccount(account)
         }
         val plan = runCatching { store.loadMasquePlan() }.getOrNull()
+        // Состояние «Подключение…» должно отображаться и для MASQUE-туннеля.
+        masqueOwned = true
+        _activeName.value = "WARP MASQUE (подключение…)"
+        _vpnState.value = Tunnel.State.Starting
         val result = MasqueController.connect(account, plan, onProgress)
         return result.fold(
             onSuccess = { route ->
@@ -475,6 +481,23 @@ object Core {
             },
         )
     }
+
+    /** Подключает WARP напрямую через MASQUE (TCP 443), минуя UDP-туннель. */
+    suspend fun connectMasqueOnly(onProgress: (String) -> Unit = {}): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                if (backend.status.value.activeTunnels.isNotEmpty()) {
+                    backend.stopAllActiveTunnels()
+                }
+                runCatching { MasqueController.stopAndWait() }
+                connectMasque(onProgress)
+            } catch (e: Exception) {
+                Result.failure(IllegalStateException(ConfigTools.formatError(e)))
+            } finally {
+                _busy.value = false
+            }
+        }
 
     private fun updateStoredConfig(updated: StoredConfig) {
         val list = _configs.value

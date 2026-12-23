@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private var updatingSpinner = false
     private var spinnerListenerSet = false
     private var pendingConnect: StoredConfig? = null
+    private var pendingMasque = false
     private var lastResultShown: OptimizationResult? = null
     private var lastSnapshot: StateSnapshot? = null
     private var progressMessage: String = ""
@@ -288,7 +289,8 @@ class MainActivity : Activity() {
             rowButton("Удалить").apply { setOnClickListener { deleteSelected() } }
         ))
         content.addView(buttonRow(
-            rowButton("Диагностика WARP").apply { setOnClickListener { runDiagnostics() } }
+            rowButton("Диагностика WARP").apply { setOnClickListener { runDiagnostics() } },
+            rowButton("MASQUE TCP 443").apply { setOnClickListener { connectMasqueOnly() } }
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -659,10 +661,14 @@ class MainActivity : Activity() {
             data?.data?.let { uri -> importFromUri(uri) }
         } else if (requestCode == vpnRequest) {
             val cfg = pendingConnect
+            val masque = pendingMasque
             pendingConnect = null
-            if (resultCode == RESULT_OK && cfg != null) {
+            pendingMasque = false
+            if (resultCode == RESULT_OK && masque) {
+                doConnectMasque()
+            } else if (resultCode == RESULT_OK && cfg != null) {
                 doConnect(cfg)
-            } else if (cfg != null) {
+            } else if (cfg != null || masque) {
                 toast("Разрешение VPN не выдано")
             }
         }
@@ -896,6 +902,38 @@ class MainActivity : Activity() {
             }
         } else {
             doConnect(cfg)
+        }
+    }
+
+    private fun connectMasqueOnly() {
+        if (Core.busy.value) return
+        val prepare = try {
+            VpnService.prepare(this)
+        } catch (e: Exception) {
+            alert("VPN недоступен", e.message ?: e.javaClass.simpleName)
+            return
+        }
+        if (prepare != null) {
+            pendingMasque = true
+            try {
+                startActivityForResult(prepare, vpnRequest)
+            } catch (e: Exception) {
+                pendingMasque = false
+                alert("VPN недоступен", e.message ?: e.javaClass.simpleName)
+            }
+        } else {
+            doConnectMasque()
+        }
+    }
+
+    private fun doConnectMasque() {
+        setProgress("Подключение WARP MASQUE (TCP 443)…")
+        uiScope.launch {
+            val res = Core.connectMasqueOnly { msg ->
+                runOnUiThread { setProgress(msg) }
+            }
+            setProgress("")
+            res.onFailure { alert("MASQUE не подключился", it.message ?: "Ошибка VPN") }
         }
     }
 

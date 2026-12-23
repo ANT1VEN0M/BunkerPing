@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
  */
 object MasqueController {
     private const val CONNECT_TIMEOUT_MS = 8_000L
+    private const val HTTP3_TIMEOUT_MS = 4_000L
 
     private data class Attempt(
         val route: MasqueRoute,
@@ -43,7 +44,10 @@ object MasqueController {
             stopAndWait()
             val target = attempt.endpoint?.substringBefore(':') ?: "auto"
             onProgress("WARP MASQUE (${attempt.route.title}, $target): подключение…")
-            if (attempt(attempt.route, attempt.endpoint)) {
+            // HTTP/3 по заблокированному UDP ждёт дольше, чем нужно для быстрого
+            // перехода на надёжный HTTP/2 поверх TCP 443.
+            val timeout = if (attempt.route.http2) CONNECT_TIMEOUT_MS else HTTP3_TIMEOUT_MS
+            if (attempt(attempt.route, attempt.endpoint, timeout)) {
                 return@withContext Result.success(attempt.route)
             }
             lastError = MasqueRuntime.lastError ?: "таймаут ${attempt.route.title}"
@@ -53,16 +57,14 @@ object MasqueController {
     }
 
     private fun h2Endpoints(account: MasqueAccount, plan: MasquePlan?): List<String> = buildList {
-        plan?.endpointH2?.trim()?.takeIf { it.isNotBlank() }?.let { host ->
-            add(if (host.contains(':')) "[$host]:443" else "$host:443")
-        }
-        // Зарегистрированный endpoint может отличаться от HTTP/2-эндпоинта;
-        // пробуем его как запасной, но официальный 162.159.198.2 всегда последний.
-        account.endpointV4.trim().takeIf { it.isNotBlank() }?.let { host ->
-            add("$host:443")
+        // HTTP/2-маршрут маскирует SNI под российский сайт; такой TLS принимает
+        // только 162.159.198.2. Старый план с другим адресом игнорируем.
+        val planned = plan?.endpointH2?.trim()?.takeIf { it.isNotBlank() }
+        if (planned == Optimizer.DEFAULT_MASQUE_H2) {
+            add("$planned:443")
         }
         add("${Optimizer.DEFAULT_MASQUE_H2}:443")
-    }.distinct().take(2)
+    }.distinct()
 
     private fun h3Endpoints(account: MasqueAccount): List<String> = buildList {
         account.endpointV4.trim().takeIf { it.isNotBlank() }?.let { add("$it:443") }
@@ -72,7 +74,7 @@ object MasqueController {
         if (isEmpty()) add("${Optimizer.DEFAULT_MASQUE_H2}:443")
     }.distinct().take(1)
 
-    private suspend fun attempt(route: MasqueRoute, endpoint: String?): Boolean {
+    private suspend fun attempt(route: MasqueRoute, endpoint: String?, timeoutMs: Long): Boolean {
         val context = Core.appContext
         val intent = Intent(context, MasqueVpnService::class.java).apply {
             action = MasqueVpnService.ACTION_START
@@ -85,7 +87,7 @@ object MasqueController {
             MasqueRuntime.failed(route, "не удалось запустить MASQUE-сервис: ${e.message ?: e.javaClass.simpleName}")
             return false
         }
-        val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             when (MasqueRuntime.phase.value) {
                 MasquePhase.CONNECTED -> if (MasqueRuntime.route == route) return true
@@ -97,7 +99,7 @@ object MasqueController {
         val detail = MasqueRuntime.lastError?.takeIf { it.isNotBlank() }
         MasqueRuntime.failed(
             route,
-            "таймаут подключения ${route.title} (${CONNECT_TIMEOUT_MS / 1000} с)" +
+            "таймаут подключения ${route.title} (${timeoutMs / 1000} с)" +
                 (if (detail != null) ": $detail" else ""),
         )
         return false
