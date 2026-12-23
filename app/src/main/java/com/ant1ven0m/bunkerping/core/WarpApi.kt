@@ -13,6 +13,9 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,8 +31,19 @@ import javax.net.ssl.SSLException
 object WarpApi {
     private val API_PATHS = listOf("/v0a2158/reg", "/v0a3531/reg")
     private const val API_HOST = "api.cloudflareclient.com"
+    private const val ROUND_TIMEOUT_MS = 5_000L
+    private const val CONNECT_TIMEOUT_MS = 2_000
+    private const val READ_TIMEOUT_MS = 3_500
 
-    suspend fun register(edgeHost: String = "188.114.96.1", port: Int = 880): Result<StoredConfig> =
+    private val apiExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "warp-api").apply { isDaemon = true }
+    }
+
+    suspend fun register(
+        edgeHost: String = "188.114.96.1",
+        port: Int = 880,
+        onProgress: (String) -> Unit = {},
+    ): Result<StoredConfig> =
         withContext(Dispatchers.IO) {
             try {
                 // Чистая реализация Curve25519 из парсера wgtunnel — работает на всех API без провайдера X25519.
@@ -51,25 +65,29 @@ object WarpApi {
                 }.toString()
 
                 var responseText: String? = null
-                val errors = mutableListOf<String>()
-                outer@ for (round in 0 until 2) {
-                    for (path in API_PATHS) {
-                        when (val attempt = postJson(path, reqBody)) {
-                            is ApiResult.Ok -> {
-                                responseText = attempt.body
-                                break@outer
-                            }
-                            is ApiResult.Error -> errors.add("${path}: ${attempt.message}")
+                var lastDetail = ""
+                for (round in 0 until 2) {
+                    onProgress(
+                        if (round == 0) "Регистрация WARP: запрос к Cloudflare…"
+                        else "Регистрация WARP: повторная попытка…"
+                    )
+                    when (val res = requestRegistration(reqBody)) {
+                        is ApiResult.Ok -> {
+                            responseText = res.body
+                            break
                         }
-                        delay(350)
+                        is ApiResult.Error -> {
+                            lastDetail = res.message
+                            if (round == 0) delay(350)
+                        }
                     }
-                    if (round == 0) delay(700)
                 }
                 val text = responseText
                     ?: return@withContext Result.failure(
                         IllegalStateException(
-                            "Не удалось зарегистрировать WARP: " +
-                                (errors.distinct().joinToString("; ").ifBlank { "нет ответа API" })
+                            "Не удалось зарегистрировать WARP (таймаут ~10 с)" +
+                                (if (lastDetail.isNotBlank()) ": $lastDetail" else "") +
+                                ". Проверьте доступ к $API_HOST кнопкой «Диагностика WARP»."
                         )
                     )
 
@@ -131,16 +149,53 @@ object WarpApi {
         data class Error(val message: String) : ApiResult
     }
 
-    private fun postJson(path: String, body: String): ApiResult {
-        val conn: HttpURLConnection = try {
-            URL("https://$API_HOST$path").openConnection() as HttpURLConnection
-        } catch (e: Exception) {
-            return ApiResult.Error(describeNetworkError(e))
+    /**
+     * Параллельно пробует оба пути API с жёстким общим дедлайном [ROUND_TIMEOUT_MS].
+     * HttpURLConnection/DNS могут игнорировать таймауты на этапе TLS/резолва,
+     * поэтому запросы вынесены в daemon-executor и ожидаются через CompletionService.
+     */
+    private fun requestRegistration(body: String): ApiResult {
+        val completion = ExecutorCompletionService<Pair<String, ApiResult>>(apiExecutor)
+        API_PATHS.forEach { path ->
+            completion.submit(java.util.concurrent.Callable {
+                try {
+                    path to doPostJson(path, body)
+                } catch (e: Exception) {
+                    path to ApiResult.Error(describeNetworkError(e))
+                }
+            })
         }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ROUND_TIMEOUT_MS)
+        var pending = API_PATHS.size
+        val errors = mutableListOf<String>()
+        while (pending > 0) {
+            val left = deadline - System.nanoTime()
+            if (left <= 0) break
+            val future = completion.poll(left, TimeUnit.NANOSECONDS) ?: break
+            pending--
+            val pair = try {
+                future.get()
+            } catch (e: Exception) {
+                errors.add(describeNetworkError(e))
+                continue
+            }
+            when (val res = pair.second) {
+                is ApiResult.Ok -> return res
+                is ApiResult.Error -> errors.add("${pair.first}: ${res.message}")
+            }
+        }
+        return ApiResult.Error(
+            if (errors.isEmpty()) "таймаут соединения с API WARP"
+            else errors.distinct().joinToString("; ")
+        )
+    }
+
+    private fun doPostJson(path: String, body: String): ApiResult {
+        val conn: HttpURLConnection = URL("https://$API_HOST$path").openConnection() as HttpURLConnection
         return try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = 7_000
-            conn.readTimeout = 7_000
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             conn.setRequestProperty("User-Agent", "okhttp/3.12.1")

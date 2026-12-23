@@ -168,10 +168,10 @@ object Core {
         }
     }
 
-    suspend fun registerWarp(): Result<StoredConfig> = withContext(Dispatchers.IO) {
+    suspend fun registerWarp(onProgress: (String) -> Unit = {}): Result<StoredConfig> = withContext(Dispatchers.IO) {
         _busy.value = true
         try {
-            val res = WarpApi.register()
+            val res = WarpApi.register(onProgress = onProgress)
             res.onSuccess { cfg ->
                 val parsed = ConfigTools.parse(cfg.raw)
                 val stored = StoredConfig(

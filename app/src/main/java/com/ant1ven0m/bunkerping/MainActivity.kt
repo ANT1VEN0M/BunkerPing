@@ -587,7 +587,9 @@ class MainActivity : Activity() {
         if (Core.busy.value) return
         setProgress("Регистрация бесплатного WARP…")
         uiScope.launch {
-            val res = Core.registerWarp()
+            val res = Core.registerWarp { msg ->
+                runOnUiThread { setProgress(msg) }
+            }
             setProgress("")
             res.onSuccess { toast("WARP-конфиг создан: ${it.name}") }
             res.onFailure { alert("Не удалось создать WARP", it.message ?: "Ошибка регистрации WARP") }
