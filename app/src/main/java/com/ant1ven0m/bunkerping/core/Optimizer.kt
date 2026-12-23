@@ -15,6 +15,7 @@ object Optimizer {
         onProgress: (String) -> Unit = {},
     ): OptimizationResult = withContext(Dispatchers.Default) {
         val parsed = ConfigTools.parse(base.raw)
+        val baseRoot = base.name.substringBefore(" · ").ifBlank { base.name }
 
         onProgress("Замер маршрута до цели ${profile.targets.firstOrNull() ?: "—"}…")
         val directPing = profile.targets.firstOrNull()?.let { NetworkTester.testTarget(it, 3) }
@@ -37,7 +38,7 @@ object Optimizer {
                     edgeHost = host,
                     rtt = rtt,
                     rawConfig = raw,
-                    name = "${base.name} · auto",
+                    name = "$baseRoot · auto",
                 )
             )
         } else {
@@ -111,7 +112,7 @@ object Optimizer {
                         edgeHost = o.host,
                         rtt = rtt,
                         rawConfig = raw,
-                        name = "${base.name} · auto",
+                        name = "$baseRoot · auto",
                     )
                 )
             }
@@ -131,7 +132,7 @@ object Optimizer {
                             error = failed?.error ?: "нет ответа",
                         ),
                         rawConfig = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, ep), 10),
-                        name = "${base.name} · auto",
+                        name = "$baseRoot · auto",
                     )
                 )
             }
@@ -159,7 +160,7 @@ object Optimizer {
         val chosenStored = chosen?.let {
             StoredConfig(
                 id = UUID.randomUUID().toString(),
-                name = "${base.name} · ${it.endpoint}",
+                name = "$baseRoot · ${it.endpoint}",
                 raw = it.rawConfig,
                 source = "auto",
                 createdAt = System.currentTimeMillis(),
@@ -168,7 +169,7 @@ object Optimizer {
             )
         }
         OptimizationResult(
-            baseName = base.name,
+            baseName = baseRoot,
             directPing = directPing,
             candidates = sorted,
             chosen = chosen,

@@ -13,10 +13,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 object Core {
     const val TUNNEL_ID = 1
+    private const val GAME_PING_SWITCH_MS = 130.0
 
     lateinit var appContext: Context
         private set
@@ -54,6 +56,10 @@ object Core {
 
     private val _lastResult = MutableStateFlow<OptimizationResult?>(null)
     val lastResult: StateFlow<OptimizationResult?> = _lastResult.asStateFlow()
+
+    /** Живой пинг до цели выбранного игрового профиля через активный VPN. */
+    private val _livePing = MutableStateFlow<PingResult?>(null)
+    val livePing: StateFlow<PingResult?> = _livePing.asStateFlow()
 
     @Volatile
     private var activeModel: TunnelModel? = null
@@ -126,6 +132,26 @@ object Core {
                 }
             }
         }
+        // Живой игровой пинг: обновляется только при здоровом туннеле.
+        scope.launch {
+            while (true) {
+                val healthy = _vpnState.value is Tunnel.State.Up.Healthy && !_busy.value
+                if (healthy) {
+                    measureGamePing()?.let { _livePing.value = it }
+                    delay(5_000)
+                } else {
+                    if (_livePing.value != null) _livePing.value = null
+                    delay(2_000)
+                }
+            }
+        }
+    }
+
+    /** Быстрый TCP-замер цели игры через текущий туннель (приложение не protected). */
+    private suspend fun measureGamePing(): PingResult? {
+        val target = selectedProfile().targets.firstOrNull() ?: return null
+        val (host, port) = NetworkTester.parseTarget(target)
+        return withTimeoutOrNull(2_200) { NetworkTester.testTcpHost(host, port, 1) }
     }
 
     fun selectedConfig(): StoredConfig? =
@@ -233,9 +259,10 @@ object Core {
                 res.masquePlan?.let { store.saveMasquePlan(it) }
                 val chosen = res.chosenStored
                 if (chosen != null) {
-                    // Заменяем прошлый авто-вариант этого же конфига, чтобы не копить дубли.
+                    // Заменяем прошлый авто-вариант этого же базового конфига, чтобы не копить дубли.
+                    val root = base.name.substringBefore(" · ")
                     val filtered = _configs.value.filterNot {
-                        it.source == "auto" && it.name.startsWith("${base.name} · ")
+                        it.source == "auto" && it.name.startsWith("$root · ")
                     }
                     _configs.value = filtered + chosen
                     store.saveConfigs(_configs.value)
@@ -391,6 +418,28 @@ object Core {
         val finalAttempts = attempts.take(maxUdpAttempts)
         var lastError: String? = null
 
+        suspend fun accept(attempt: WarpAttempt, raw: String, ping: PingResult?): Result<Unit> {
+            val endpoint = attempt.endpoint
+            val baseName = config.name.substringBefore(" · ").ifBlank { "WARP auto" }
+            val updated = config.copy(
+                name = if (config.source == "auto") "$baseName · $endpoint" else config.name,
+                raw = raw,
+                endpoint = endpoint,
+                kind = ConfigTools.configKind(raw),
+            )
+            updateStoredConfig(updated)
+            selectConfig(config.id)
+            if (ping?.ok == true) _livePing.value = ping
+            onProgress("")
+            return Result.success(Unit)
+        }
+
+        // Если первый здоровый маршрут даёт высокий пинг до цели игры,
+        // пробуем следующий лучший и оставляем тот, что быстрее в игре.
+        var fallbackAttempt: WarpAttempt? = null
+        var fallbackRaw: String? = null
+        var fallbackPing: PingResult? = null
+        var triedFallbackNext = false
         for ((index, attempt) in finalAttempts.withIndex()) {
             val endpoint = attempt.endpoint
             onProgress("WARP ${index + 1}/${finalAttempts.size}: ${attempt.variant.label} $endpoint…")
@@ -408,17 +457,32 @@ object Core {
             }
             val healthy = awaitHealthy(if (hasWorkingProbe) 3500 else 2800)
             if (healthy) {
-                val baseName = config.name.substringBefore(" · ").ifBlank { "WARP auto" }
-                val updated = config.copy(
-                    name = if (config.source == "auto") "$baseName · $endpoint" else config.name,
-                    raw = raw,
-                    endpoint = endpoint,
-                    kind = ConfigTools.configKind(raw),
-                )
-                updateStoredConfig(updated)
-                selectConfig(config.id)
-                onProgress("")
-                return Result.success(Unit)
+                val gamePing = measureGamePing()
+                val pingMs = gamePing?.takeIf { it.ok }?.avgMs
+                val highPing = pingMs != null && pingMs > GAME_PING_SWITCH_MS
+                val canTryNext = index < finalAttempts.lastIndex && !triedFallbackNext
+                if (highPing && canTryNext) {
+                    triedFallbackNext = true
+                    if (fallbackAttempt == null || pingMs!! < (fallbackPing?.avgMs ?: Double.MAX_VALUE)) {
+                        fallbackAttempt = attempt
+                        fallbackRaw = raw
+                        fallbackPing = gamePing
+                    }
+                    onProgress("Пинг до игры высокий, пробуем следующий маршрут…")
+                    runCatching { backend.stopAllActiveTunnels() }
+                    continue
+                }
+                val fallbackPingMs = fallbackPing?.takeIf { it.ok }?.avgMs
+                if (fallbackAttempt != null && fallbackRaw != null &&
+                    (pingMs == null || fallbackPingMs == null || fallbackPingMs < pingMs)
+                ) {
+                    // Возвращаемся на ранее найденный более быстрый для игры маршрут.
+                    runCatching { backend.stopAllActiveTunnels() }
+                    if (startTunnel(config, fallbackRaw).isSuccess && awaitHealthy(2500)) {
+                        return accept(fallbackAttempt, fallbackRaw, fallbackPing)
+                    }
+                }
+                return accept(attempt, raw, gamePing)
             }
             lastError = if (attempt.variant.label == "AmneziaWG") {
                 "AmneziaWG $endpoint — нет рукопожатия"
@@ -426,6 +490,13 @@ object Core {
                 "$endpoint — нет рукопожатия"
             }
             runCatching { backend.stopAllActiveTunnels() }
+        }
+        // Если пробные следующие маршруты не поднялись, возвращаемся к уже проверенному.
+        if (fallbackAttempt != null && fallbackRaw != null) {
+            runCatching { backend.stopAllActiveTunnels() }
+            if (startTunnel(config, fallbackRaw).isSuccess && awaitHealthy(2500)) {
+                return accept(fallbackAttempt, fallbackRaw, fallbackPing)
+            }
         }
         runCatching { backend.stopAllActiveTunnels() }
         activeModel = null
@@ -516,6 +587,7 @@ object Core {
             val result = backend.stopAllActiveTunnels()
             _vpnState.value = Tunnel.State.Down
             _activeName.value = null
+            _livePing.value = null
             result
         } catch (e: Exception) {
             Result.failure(IllegalStateException(ConfigTools.formatError(e)))
@@ -523,6 +595,11 @@ object Core {
             activeModel = null
             _busy.value = false
         }
+    }
+
+    fun isWarpConfig(config: StoredConfig): Boolean {
+        val parsed = runCatching { ConfigTools.parse(config.raw) }.getOrNull() ?: return false
+        return parsed.host != null && WarpProbe.isWarpHost(parsed.host)
     }
 
     fun isVpnUp(): Boolean {
@@ -539,7 +616,7 @@ object Core {
     }
 
     fun defaultProfiles(): List<GameProfile> = listOf(
-        GameProfile("freefire", "Free Fire", listOf("ff.garena.com:443", "1.1.1.1:443")),
+        GameProfile("freefire", "Free Fire", listOf("ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443")),
         GameProfile("pubgm", "PUBG Mobile", listOf("www.pubgmobile.com:443", "1.1.1.1:443")),
         GameProfile("mlbb", "Mobile Legends", listOf("www.mobilelegends.com:443", "1.1.1.1:443")),
         GameProfile("standoff", "Standoff 2", listOf("standoff2.com:443", "1.1.1.1:443")),

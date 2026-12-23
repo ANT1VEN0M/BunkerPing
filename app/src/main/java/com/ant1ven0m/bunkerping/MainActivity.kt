@@ -39,6 +39,7 @@ import com.ant1ven0m.bunkerping.core.Core
 import com.ant1ven0m.bunkerping.core.GameProfile
 import com.ant1ven0m.bunkerping.core.NetworkTester
 import com.ant1ven0m.bunkerping.core.OptimizationResult
+import com.ant1ven0m.bunkerping.core.PingResult
 import com.ant1ven0m.bunkerping.core.StoredConfig
 import com.ant1ven0m.bunkerping.core.WarpDiagnostics
 import com.wgtunnel.backend.Tunnel
@@ -457,7 +458,8 @@ class MainActivity : Activity() {
         uiScope.launch {
             combine(
                 Core.configs, Core.selectedConfigId, Core.vpnState, Core.busy,
-                Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName
+                Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName,
+                Core.livePing
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 StateSnapshot(
@@ -469,6 +471,7 @@ class MainActivity : Activity() {
                     profiles = values[5] as List<GameProfile>,
                     lastResult = values[6] as OptimizationResult?,
                     activeName = values[7] as String?,
+                    livePing = values[8] as PingResult?,
                 )
             }.collect { render(it) }
         }
@@ -489,6 +492,7 @@ class MainActivity : Activity() {
         val profiles: List<GameProfile>,
         val lastResult: OptimizationResult?,
         val activeName: String?,
+        val livePing: PingResult?,
     )
 
     private fun networkLabel(): String {
@@ -527,16 +531,22 @@ class MainActivity : Activity() {
         )
         val selectedName = s.configs.firstOrNull { it.id == s.selectedId }?.name
         val activeName = if (s.vpnState !is Tunnel.State.Down) s.activeName ?: selectedName else selectedName
+        val profileName = s.profiles.firstOrNull { it.id == s.profileId }?.name
+            ?: s.profiles.firstOrNull()?.name ?: "игра"
         statusDetail.text = buildString {
             append("Сеть: ").append(networkLabel())
             if (s.vpnState !is Tunnel.State.Down && activeName != null) {
                 append(" · туннель: ").append(activeName)
             }
+            val live = s.livePing
+            if (s.vpnState is Tunnel.State.Up.Healthy && live?.ok == true) {
+                append(" · пинг ").append("%.0f".format(live.avgMs ?: 0.0)).append(" мс")
+            }
         }
         connectHint.text = when {
-            s.vpnState !is Tunnel.State.Down -> "Активный туннель: ${activeName ?: "VPN"}"
-            activeName != null -> "Выбран конфиг: $activeName"
-            else -> "Сначала импортируйте конфиг или создайте WARP"
+            s.vpnState !is Tunnel.State.Down -> "Игра: $profileName · ${activeName ?: "VPN"}"
+            activeName != null -> "Автоподстройка: $profileName · $activeName"
+            else -> "Сначала создайте WARP или импортируйте конфиг"
         }
 
         // Конфиги: перестраиваем список только при изменении набора/выбора
@@ -617,6 +627,7 @@ class MainActivity : Activity() {
                     val list = Core.profiles.value
                     if (position in list.indices && list[position].id != Core.selectedProfileId.value) {
                         Core.selectProfile(list[position].id)
+                        autoTuneForProfile(list[position])
                     }
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -955,6 +966,25 @@ class MainActivity : Activity() {
                 }
             }
             showReportDialog("Результаты замера", msg, copyable = true)
+        }
+    }
+
+    /** При смене игры автоматически подстраивает WARP-конфиг под её низкий пинг. */
+    private fun autoTuneForProfile(profile: GameProfile) {
+        if (Core.busy.value || Core.isVpnUp()) return
+        val cfg = Core.selectedConfig() ?: return
+        if (!Core.isWarpConfig(cfg)) return
+        uiScope.launch {
+            setProgress("Автоподстройка под ${profile.name}…")
+            val res = Core.optimize(cfg, profile) { msg ->
+                runOnUiThread { setProgress(msg) }
+            }
+            setProgress("")
+            res.onSuccess { r ->
+                val fastest = r.chosen?.rtt?.avgMs
+                val suffix = if (fastest != null) " · ${"%.0f".format(fastest)} мс" else " · MASQUE TCP 443"
+                toast("Подстроено под ${profile.name}$suffix")
+            }
         }
     }
 
