@@ -73,6 +73,7 @@ class MainActivity : Activity() {
     private var pendingMasque = false
     private var lastResultShown: OptimizationResult? = null
     private var lastSnapshot: StateSnapshot? = null
+    private var lastNoticeId: Long = 0L
     private var progressMessage: String = ""
     private var configsKey: String? = null
 
@@ -100,6 +101,7 @@ class MainActivity : Activity() {
         buildUi()
         applySystemInsets()
         observeState()
+        observeNotices()
         handleIntent(intent)
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -454,6 +456,17 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun observeNotices() {
+        uiScope.launch {
+            Core.notice.collect { notice ->
+                if (notice != null && notice.id != lastNoticeId) {
+                    lastNoticeId = notice.id
+                    toast(notice.message)
+                }
+            }
+        }
+    }
+
     private fun observeState() {
         uiScope.launch {
             combine(
@@ -540,7 +553,13 @@ class MainActivity : Activity() {
             }
             val live = s.livePing
             if (s.vpnState is Tunnel.State.Up.Healthy && live?.ok == true) {
-                append(" · пинг ").append("%.0f".format(live.avgMs ?: 0.0)).append(" мс")
+                val ms = live.avgMs ?: 0.0
+                val quality = when {
+                    ms <= 80.0 -> "низкий"
+                    ms <= 140.0 -> "средний"
+                    else -> "высокий"
+                }
+                append(" · пинг ").append("%.0f".format(ms)).append(" мс (").append(quality).append(")")
             }
         }
         connectHint.text = when {

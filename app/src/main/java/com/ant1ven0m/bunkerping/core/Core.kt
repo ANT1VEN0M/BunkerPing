@@ -61,6 +61,14 @@ object Core {
     private val _livePing = MutableStateFlow<PingResult?>(null)
     val livePing: StateFlow<PingResult?> = _livePing.asStateFlow()
 
+    data class CoreNotice(val id: Long, val message: String)
+
+    private val _notice = MutableStateFlow<CoreNotice?>(null)
+    val notice: StateFlow<CoreNotice?> = _notice.asStateFlow()
+
+    @Volatile
+    private var autoHandlingNetwork = false
+
     @Volatile
     private var activeModel: TunnelModel? = null
 
@@ -90,7 +98,10 @@ object Core {
             ?.takeIf { id -> loadedConfigs.any { it.id == id } }
             ?: loadedConfigs.firstOrNull()?.id
 
-        _profiles.value = store.loadProfiles(defaultProfiles())
+        val storedProfiles = store.loadProfiles(defaultProfiles())
+        val mergedProfiles = mergeProfiles(storedProfiles, defaultProfiles())
+        if (mergedProfiles != storedProfiles) store.saveProfiles(mergedProfiles)
+        _profiles.value = mergedProfiles
         _selectedProfileId.value = store.loadSelectedProfileId()
             ?.takeIf { id -> _profiles.value.any { it.id == id } }
             ?: _profiles.value.first().id
@@ -132,6 +143,26 @@ object Core {
                 }
             }
         }
+        // Реакция на смену физической сети (Wi-Fi ↔ мобильная): автоподстройка
+        // под игру или автоматическое переподключение, если VPN был активен.
+        scope.launch {
+            var lastKey: String? = null
+            networkMonitor.underlyingKey.collect { key ->
+                if (key == null) return@collect
+                val previous = lastKey
+                lastKey = key
+                if (previous == null || previous == key) return@collect
+                delay(1800)
+                if (networkMonitor.underlyingKey.value != key) return@collect
+                if (_busy.value || autoHandlingNetwork) return@collect
+                autoHandlingNetwork = true
+                try {
+                    handleNetworkChanged()
+                } finally {
+                    autoHandlingNetwork = false
+                }
+            }
+        }
         // Живой игровой пинг: обновляется только при здоровом туннеле.
         scope.launch {
             while (true) {
@@ -144,6 +175,48 @@ object Core {
                     delay(2_000)
                 }
             }
+        }
+    }
+
+    private fun postNotice(message: String) {
+        _notice.value = CoreNotice(System.currentTimeMillis(), message)
+    }
+
+    /** Сохраняем пользовательские правки профилей, добавляя новые игры из обновления. */
+    private fun mergeProfiles(stored: List<GameProfile>, defaults: List<GameProfile>): List<GameProfile> {
+        val ids = stored.map { it.id }.toSet()
+        val additions = defaults.filterNot { it.id in ids }
+        return if (additions.isEmpty()) stored else stored + additions
+    }
+
+    private suspend fun handleNetworkChanged() {
+        val profile = selectedProfile()
+        val cfg = selectedConfig() ?: return
+        if (isVpnUp()) {
+            postNotice("Сеть изменилась — переподключаюсь под ${profile.name}…")
+            disconnect()
+            if (isWarpConfig(cfg)) {
+                val tuned = optimize(cfg, profile) {}.getOrNull()?.chosenStored
+                val target = tuned ?: selectedConfig() ?: cfg
+                connect(target) {}
+            } else {
+                connect(cfg) {}
+            }
+            postNotice(
+                if (isVpnUp()) "Сеть изменилась: переподключено · ${profile.name}"
+                else "Сеть изменилась: не удалось переподключиться"
+            )
+            return
+        }
+        if (!isWarpConfig(cfg)) return
+        postNotice("Сеть изменилась — автоподстройка под ${profile.name}…")
+        val res = optimize(cfg, profile) {}
+        res.onSuccess { r ->
+            val suffix = r.chosen?.rtt?.avgMs?.let { " · ${"%.0f".format(it)} мс" }
+                ?: " · MASQUE TCP 443"
+            postNotice("Сеть изменилась: конфиг подстроен под ${profile.name}$suffix")
+        }.onFailure {
+            postNotice("Сеть изменилась: автоподстройка не удалась")
         }
     }
 
@@ -618,8 +691,19 @@ object Core {
     fun defaultProfiles(): List<GameProfile> = listOf(
         GameProfile("freefire", "Free Fire", listOf("ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443")),
         GameProfile("pubgm", "PUBG Mobile", listOf("www.pubgmobile.com:443", "1.1.1.1:443")),
+        GameProfile("bgmi", "BGMI", listOf("www.battlegroundsmobileindia.com:443", "1.1.1.1:443")),
         GameProfile("mlbb", "Mobile Legends", listOf("www.mobilelegends.com:443", "1.1.1.1:443")),
         GameProfile("standoff", "Standoff 2", listOf("standoff2.com:443", "1.1.1.1:443")),
+        GameProfile("codm", "Call of Duty: Mobile", listOf("www.callofduty.com:443", "1.1.1.1:443")),
+        GameProfile("roblox", "Roblox", listOf("www.roblox.com:443", "1.1.1.1:443")),
+        GameProfile("brawlstars", "Brawl Stars", listOf("www.brawlstars.com:443", "1.1.1.1:443")),
+        GameProfile("clashofclans", "Clash of Clans", listOf("www.clashofclans.com:443", "1.1.1.1:443")),
+        GameProfile("clashroyale", "Clash Royale", listOf("clashroyale.com:443", "1.1.1.1:443")),
+        GameProfile("genshin", "Genshin Impact", listOf("genshin.hoyoverse.com:443", "1.1.1.1:443")),
+        GameProfile("fortnite", "Fortnite", listOf("www.epicgames.com:443", "1.1.1.1:443")),
+        GameProfile("wildrift", "Wild Rift", listOf("wildrift.leagueoflegends.com:443", "1.1.1.1:443")),
+        GameProfile("arenaofvalor", "Arena of Valor", listOf("www.arenaofvalor.com:443", "1.1.1.1:443")),
+        GameProfile("amongus", "Among Us", listOf("innersloth.com:443", "1.1.1.1:443")),
         GameProfile("universal", "Универсальный", listOf("1.1.1.1:443", "8.8.8.8:443")),
     )
 }
