@@ -2,10 +2,14 @@ package com.ant1ven0m.bunkerping
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.text.SpannableString
 import android.text.Spanned
@@ -18,6 +22,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowInsets
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -150,6 +155,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun accentFill(radiusDp: Int): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.parseColor("#FF3B4C"), Color.parseColor("#D9142A"))
+        ).apply {
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+
     private fun TextView.style(sizeSp: Float, color: Int = COL_TEXT, bold: Boolean = false) {
         textSize = sizeSp
         setTextColor(color)
@@ -163,7 +176,7 @@ class MainActivity : Activity() {
         letterSpacing = 0.02f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setTextColor(Color.WHITE)
-        background = rounded(COL_ACCENT, null, 18)
+        background = accentFill(18)
         minHeight = dp(52)
         setPadding(dp(18), dp(10), dp(18), dp(10))
         stateListAnimator = null
@@ -366,7 +379,7 @@ class MainActivity : Activity() {
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_BAR)
-            setPadding(dp(18), dp(10), dp(18), dp(12))
+            setPadding(dp(18), dp(12), dp(18), dp(14))
         }
         busyText = TextView(this).apply {
             visibility = View.GONE
@@ -382,7 +395,7 @@ class MainActivity : Activity() {
             minHeight = dp(56)
             textSize = 15.5f
             letterSpacing = 0.04f
-            background = rounded(COL_ACCENT, null, 28)
+            background = accentFill(28)
             setOnClickListener { toggleConnect() }
         }
         bottomBar.addView(busyText)
@@ -391,6 +404,11 @@ class MainActivity : Activity() {
 
         rootView.addView(scroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        rootView.addView(View(this).apply {
+            setBackgroundColor(COL_BORDER)
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
         ))
         rootView.addView(bottomBar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -580,9 +598,7 @@ class MainActivity : Activity() {
             (0 until names.size).any { currentAdapter.getItem(it) != names[it] }
         ) {
             updatingSpinner = true
-            profilesAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, names).apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
+            profilesAdapter = DarkSpinnerAdapter(names)
             profilesSpinner.adapter = profilesAdapter
             updatingSpinner = false
         }
@@ -616,7 +632,7 @@ class MainActivity : Activity() {
         connectButton.alpha = if (s.busy) 0.6f else 1f
         if (isDown) {
             connectButton.text = "ПОДКЛЮЧИТЬ VPN"
-            connectButton.background = rounded(COL_ACCENT, null, 28)
+            connectButton.background = accentFill(28)
             connectButton.setTextColor(Color.WHITE)
         } else {
             connectButton.text = "ОТКЛЮЧИТЬ VPN"
@@ -726,11 +742,7 @@ class MainActivity : Activity() {
             val report = runCatching { WarpDiagnostics.run(Core.selectedConfig()) }
                 .getOrElse { "Ошибка диагностики: ${ConfigTools.formatError(it)}" }
             setProgress("")
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Диагностика WARP")
-                .setMessage(report)
-                .setPositiveButton("OK", null)
-                .show()
+            showReportDialog("Диагностика WARP", report, copyable = true)
         }
     }
 
@@ -942,11 +954,7 @@ class MainActivity : Activity() {
                     append("Замер выполнен напрямую, без VPN. Подключите VPN и повторите замер, чтобы оценить путь через туннель.")
                 }
             }
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Результаты замера")
-                .setMessage(msg)
-                .setPositiveButton("OK", null)
-                .show()
+            showReportDialog("Результаты замера", msg, copyable = true)
         }
     }
 
@@ -1055,10 +1063,97 @@ class MainActivity : Activity() {
     }
 
     private fun alert(title: String, message: String) {
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("OK", null)
-            .show()
+        showReportDialog(title, message, copyable = false)
+    }
+
+    private inner class DarkSpinnerAdapter(items: List<String>) :
+        ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+        init {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val tv = super.getView(position, convertView, parent) as TextView
+            tv.setTextColor(COL_TEXT)
+            tv.textSize = 15.5f
+            tv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD))
+            tv.includeFontPadding = false
+            return tv
+        }
+
+        override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val tv = super.getDropDownView(position, convertView, parent) as TextView
+            tv.setTextColor(COL_TEXT)
+            tv.textSize = 14.5f
+            tv.setBackgroundColor(COL_SURFACE)
+            tv.setPadding(dp(14), dp(12), dp(14), dp(12))
+            return tv
+        }
+    }
+
+    private fun showReportDialog(title: String, message: String, copyable: Boolean) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(COL_CARD, COL_BORDER, 24)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+        root.addView(TextView(this).apply {
+            text = "BUNKERPING"
+            style(10f, COL_ACCENT, true)
+            letterSpacing = 0.18f
+        })
+        root.addView(TextView(this).apply {
+            text = title
+            style(19f, COL_TEXT, true)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+        val body = TextView(this).apply {
+            text = message
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#D6D6DC"))
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = rounded(COL_BG, COL_BORDER, 14)
+        }
+        val maxReportHeight = minOf(dp(430), (resources.displayMetrics.heightPixels * 0.54f).toInt())
+        val scroll = ScrollView(this).apply {
+            addView(body)
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                if (message.length > 700) maxReportHeight else ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        root.addView(scroll)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        if (copyable) {
+            row.addView(rowify(secondaryButton("Копировать")).apply {
+                setOnClickListener {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText(title, message))
+                    toast("Скопировано")
+                    dialog.dismiss()
+                }
+            })
+        }
+        row.addView(rowify(accentGhostButton("OK")).apply {
+            setOnClickListener { dialog.dismiss() }
+        })
+        root.addView(row)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.78f)
+            val width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.show()
     }
 }

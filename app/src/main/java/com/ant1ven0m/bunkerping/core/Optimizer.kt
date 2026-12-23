@@ -41,7 +41,7 @@ object Optimizer {
                 )
             )
         } else {
-            val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint).take(120)
+            val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint).take(192)
             val rawIsAmnezia = ConfigTools.isAmneziaRaw(base.raw)
             val awgRaw = if (rawIsAmnezia) base.raw else ConfigTools.withAmneziaObfuscation(base.raw)
             val awgParsed = if (rawIsAmnezia) parsed else ConfigTools.parse(awgRaw)
@@ -50,8 +50,8 @@ object Optimizer {
                 return WarpProbe.probeEndpoints(
                     parsed = parsedInfo,
                     endpoints = endpoints,
-                    timeoutMs = 800,
-                    parallelism = 24,
+                    timeoutMs = 750,
+                    parallelism = 32,
                     stopOnFirstSuccess = false,
                     onProgress = { checked, total ->
                         onProgress("Проверка $label (handshake): $checked/$total…")
@@ -84,7 +84,14 @@ object Optimizer {
             }
 
             val working = outcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
-            working.take(4).forEach { o ->
+            // Оставляем только эндпоинты в узком «низком» коридоре от лучшего RTT,
+            // чтобы автоподбор не выбрал случайно медленный маршрут.
+            val bestRtt = working.firstOrNull()?.rttMs ?: Double.MAX_VALUE
+            val lowPing = working.filter { o ->
+                val rtt = o.rttMs ?: Double.MAX_VALUE
+                rtt - bestRtt <= LOW_PING_BAND_MS
+            }
+            lowPing.take(4).forEach { o ->
                 val endpoint = o.endpoint
                 val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, endpoint), 10)
                 val rtt = PingResult(
@@ -198,4 +205,5 @@ object Optimizer {
     fun isWarpEdge(host: String): Boolean = WarpProbe.isWarpHost(host)
 
     const val DEFAULT_MASQUE_H2 = "162.159.198.2"
+    private const val LOW_PING_BAND_MS = 12.0
 }

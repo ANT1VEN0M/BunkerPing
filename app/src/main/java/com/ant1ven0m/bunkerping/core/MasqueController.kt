@@ -12,7 +12,7 @@ import kotlinx.coroutines.withContext
  */
 object MasqueController {
     private const val CONNECT_TIMEOUT_MS = 8_000L
-    private const val HTTP3_TIMEOUT_MS = 4_000L
+    private const val HTTP3_TIMEOUT_MS = 3_500L
 
     private data class Attempt(
         val route: MasqueRoute,
@@ -25,19 +25,28 @@ object MasqueController {
         plan: MasquePlan? = null,
         onProgress: (String) -> Unit = {},
     ): Result<MasqueRoute> = withContext(Dispatchers.IO) {
-        val h2Endpoints = h2Endpoints(account, plan)
         val h3Endpoints = h3Endpoints(account)
         val routes = if (plan?.preferHttp3 == true) {
-            listOf(MasqueRoute.HTTP3_PLAIN, MasqueRoute.HTTP3, MasqueRoute.HTTP2)
+            listOf(
+                MasqueRoute.HTTP3_PLAIN, MasqueRoute.HTTP3,
+                MasqueRoute.HTTP2, MasqueRoute.HTTP2_OFFICIAL,
+            )
         } else {
-            listOf(MasqueRoute.HTTP2, MasqueRoute.HTTP3_PLAIN, MasqueRoute.HTTP3)
+            listOf(
+                MasqueRoute.HTTP2, MasqueRoute.HTTP2_OFFICIAL,
+                MasqueRoute.HTTP3_PLAIN, MasqueRoute.HTTP3,
+            )
         }
         val attempts = routes.flatMap { route ->
-            if (route.http2) {
-                h2Endpoints.map { Attempt(route, it) }
-            } else {
-                h3Endpoints.map { Attempt(route, it) }
+            val endpoints = when (route) {
+                MasqueRoute.HTTP2 -> h2Endpoints(plan)
+                MasqueRoute.HTTP2_OFFICIAL -> listOf(
+                    "162.159.198.2:443",
+                    "162.159.198.1:443",
+                )
+                else -> h3Endpoints
             }
+            endpoints.map { Attempt(route, it) }
         }
         var lastError = "нет доступных маршрутов"
         for (attempt in attempts) {
@@ -56,7 +65,7 @@ object MasqueController {
         Result.failure(IllegalStateException("MASQUE: $lastError"))
     }
 
-    private fun h2Endpoints(account: MasqueAccount, plan: MasquePlan?): List<String> = buildList {
+    private fun h2Endpoints(plan: MasquePlan?): List<String> = buildList {
         // HTTP/2-маршрут маскирует SNI под российский сайт; такой TLS принимает
         // только 162.159.198.2. Старый план с другим адресом игнорируем.
         val planned = plan?.endpointH2?.trim()?.takeIf { it.isNotBlank() }
