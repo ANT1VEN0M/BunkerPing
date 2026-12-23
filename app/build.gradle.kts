@@ -10,8 +10,8 @@ android {
         applicationId = "com.ant1ven0m.bunkerping"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

@@ -13,14 +13,15 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
-import java.util.concurrent.ExecutorCompletionService
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 /**
@@ -29,8 +30,10 @@ import javax.net.ssl.SSLException
  * Ключи создаются на устройстве и никуда не отправляются, кроме публичного ключа в API WARP.
  */
 object WarpApi {
+    // api.devices.cloudflare.com — актуальный хост API, доступен там, где
+    // api.cloudflareclient.com блокируется/таймаутит.
+    private val API_HOSTS = listOf("api.devices.cloudflare.com", "api.cloudflareclient.com")
     private val API_PATHS = listOf("/v0a2158/reg", "/v0a3531/reg")
-    private const val API_HOST = "api.cloudflareclient.com"
     private const val ROUND_TIMEOUT_MS = 5_000L
     private const val CONNECT_TIMEOUT_MS = 2_000
     private const val READ_TIMEOUT_MS = 3_500
@@ -59,12 +62,15 @@ object WarpApi {
                     put("install_id", "")
                     put("fcm_token", "")
                     put("tos", sdf.format(Date()))
-                    put("model", "Android")
-                    put("serial_number", "")
-                    put("locale", "ru_RU")
+                    put("model", "PC")
+                    put("serial_number", UUID.randomUUID().toString().replace("-", "").take(16))
+                    put("key_type", "curve25519")
+                    put("tunnel_type", "wireguard")
+                    put("locale", "en_US")
+                    put("warp_enabled", true)
                 }.toString()
 
-                var responseText: String? = null
+                var response: ApiResult.Ok? = null
                 var lastDetail = ""
                 for (round in 0 until 2) {
                     onProgress(
@@ -73,7 +79,7 @@ object WarpApi {
                     )
                     when (val res = requestRegistration(reqBody)) {
                         is ApiResult.Ok -> {
-                            responseText = res.body
+                            response = res
                             break
                         }
                         is ApiResult.Error -> {
@@ -82,16 +88,21 @@ object WarpApi {
                         }
                     }
                 }
-                val text = responseText
+                val ok = response
                     ?: return@withContext Result.failure(
                         IllegalStateException(
                             "Не удалось зарегистрировать WARP (таймаут ~10 с)" +
                                 (if (lastDetail.isNotBlank()) ": $lastDetail" else "") +
-                                ". Проверьте доступ к $API_HOST кнопкой «Диагностика WARP»."
+                                ". Проверьте доступ к ${API_HOSTS.joinToString(" / ")} кнопкой «Диагностика WARP»."
                         )
                     )
 
-                val root = JSONObject(text)
+                val root = JSONObject(ok.body)
+                if (!root.optBoolean("warp_enabled", false)) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Cloudflare не включил WARP для нового устройства (warp_enabled=false)")
+                    )
+                }
                 val cfg = root.getJSONObject("config")
                 val iface = cfg.getJSONObject("interface")
                 val addresses = iface.getJSONObject("addresses")
@@ -150,24 +161,32 @@ object WarpApi {
     }
 
     /**
-     * Параллельно пробует оба пути API с жёстким общим дедлайном [ROUND_TIMEOUT_MS].
+     * Параллельно пробует оба хоста и оба пути API с жёстким общим дедлайном [ROUND_TIMEOUT_MS].
      * HttpURLConnection/DNS могут игнорировать таймауты на этапе TLS/резолва,
      * поэтому запросы вынесены в daemon-executor и ожидаются через CompletionService.
      */
     private fun requestRegistration(body: String): ApiResult {
+        val targets = API_HOSTS.flatMap { host ->
+            API_PATHS.map { path -> Triple(host, "https://$host", path) }
+        }
         val completion = ExecutorCompletionService<Pair<String, ApiResult>>(apiExecutor)
-        API_PATHS.forEach { path ->
-            completion.submit(java.util.concurrent.Callable {
+        targets.forEach { (host, baseUrl, path) ->
+            completion.submit(Callable {
                 try {
-                    path to doPostJson(path, body)
+                    val res = when (val r = doJson(baseUrl, path, "POST", body)) {
+                        is ApiResult.Ok -> ApiResult.Ok(r.body)
+                        is ApiResult.Error -> ApiResult.Error("$path: ${r.message}")
+                    }
+                    host to res
                 } catch (e: Exception) {
-                    path to ApiResult.Error(describeNetworkError(e))
+                    host to ApiResult.Error(describeNetworkError(e))
                 }
             })
         }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ROUND_TIMEOUT_MS)
-        var pending = API_PATHS.size
+        var pending = targets.size
         val errors = mutableListOf<String>()
+        var fallbackOk: ApiResult.Ok? = null
         while (pending > 0) {
             val left = deadline - System.nanoTime()
             if (left <= 0) break
@@ -180,28 +199,47 @@ object WarpApi {
                 continue
             }
             when (val res = pair.second) {
-                is ApiResult.Ok -> return res
-                is ApiResult.Error -> errors.add("${pair.first}: ${res.message}")
+                is ApiResult.Ok -> {
+                    if (isEnabledRegistration(res.body)) return res
+                    // Ответ 200, но без включённого WARP: ждём другой endpoint,
+                    // а если его нет — вернём этот для понятной ошибки.
+                    if (fallbackOk == null) fallbackOk = res
+                }
+                is ApiResult.Error -> errors.add("${pair.first}${res.message}")
             }
         }
+        fallbackOk?.let { return it }
         return ApiResult.Error(
             if (errors.isEmpty()) "таймаут соединения с API WARP"
             else errors.distinct().joinToString("; ")
         )
     }
 
-    private fun doPostJson(path: String, body: String): ApiResult {
-        val conn: HttpURLConnection = URL("https://$API_HOST$path").openConnection() as HttpURLConnection
+    private fun isEnabledRegistration(body: String): Boolean = runCatching {
+        JSONObject(body).optBoolean("warp_enabled", false)
+    }.getOrDefault(false)
+
+    private fun doJson(
+        baseUrl: String,
+        path: String,
+        method: String,
+        body: String? = null,
+        bearer: String? = null,
+    ): ApiResult {
+        val conn: HttpURLConnection = URL("$baseUrl$path").openConnection() as HttpURLConnection
         return try {
-            conn.requestMethod = "POST"
+            conn.requestMethod = method
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
-            conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             conn.setRequestProperty("User-Agent", "okhttp/3.12.1")
             conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("CF-Client-Version", "a-6.30-2158")
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            conn.setRequestProperty("CF-Client-Version", "a-7.21-0721")
+            if (bearer != null) conn.setRequestProperty("Authorization", "Bearer $bearer")
+            if (body != null) {
+                conn.doOutput = true
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            }
             val code = conn.responseCode
             if (code !in 200..299) {
                 val errText = runCatching {
@@ -222,7 +260,7 @@ object WarpApi {
     }
 
     private fun describeNetworkError(e: Throwable): String = when (e) {
-        is UnknownHostException -> "DNS не нашёл $API_HOST"
+        is UnknownHostException -> "DNS не нашёл API WARP"
         is SocketTimeoutException -> "таймаут соединения с API WARP"
         is SSLException -> "ошибка TLS до API WARP (${e.javaClass.simpleName})"
         is ConnectException -> "нет соединения с API WARP"

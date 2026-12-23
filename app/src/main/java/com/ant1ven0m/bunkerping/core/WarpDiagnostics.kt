@@ -16,14 +16,14 @@ import javax.net.ssl.SSLException
  * Приватные ключи и содержимое конфига в отчёт не попадают.
  */
 object WarpDiagnostics {
-    private const val API_HOST = "api.cloudflareclient.com"
+    private val API_HOSTS = listOf("api.devices.cloudflare.com", "api.cloudflareclient.com")
 
     suspend fun run(selected: StoredConfig?): String = withContext(Dispatchers.IO) {
         val lines = mutableListOf<String>()
-        lines.add("DNS $API_HOST:")
-        lines.add("  " + checkDns())
+        lines.add("DNS API WARP:")
+        API_HOSTS.forEach { host -> lines.add("  $host: ${checkDns(host)}") }
         lines.add("HTTPS API WARP:")
-        lines.add("  " + checkHttps())
+        API_HOSTS.forEach { host -> lines.add("  $host: ${checkHttps(host)}") }
 
         val cfg = selected
         if (cfg == null) {
@@ -57,27 +57,27 @@ object WarpDiagnostics {
         lines.joinToString("\n")
     }
 
-    private fun checkDns(): String = try {
-        val ips = InetAddress.getAllByName(API_HOST).mapNotNull { it.hostAddress }.distinct()
+    private fun checkDns(host: String): String = try {
+        val ips = InetAddress.getAllByName(host).mapNotNull { it.hostAddress }.distinct()
         if (ips.isEmpty()) "не найден" else "OK (${ips.take(3).joinToString(", ")})"
     } catch (e: Exception) {
         "ошибка: ${e.javaClass.simpleName}"
     }
 
-    private fun checkHttps(): String {
+    private fun checkHttps(host: String): String {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("https://$API_HOST/v0a2158/reg").openConnection() as HttpURLConnection).apply {
+            conn = (URL("https://$host/v0a2158/reg").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 7_000
-                readTimeout = 7_000
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("User-Agent", "okhttp/3.12.1")
             }
             val code = conn.responseCode
             "TLS OK, HTTP $code"
         } catch (e: Exception) {
             when (e) {
-                is UnknownHostException -> "DNS не нашёл $API_HOST"
+                is UnknownHostException -> "DNS не нашёл $host"
                 is SocketTimeoutException -> "таймаут соединения"
                 is SSLException -> "ошибка TLS (${e.javaClass.simpleName})"
                 is ConnectException -> "соединение отклонено"
