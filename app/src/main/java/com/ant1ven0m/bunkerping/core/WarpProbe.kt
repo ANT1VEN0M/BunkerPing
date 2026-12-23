@@ -1,0 +1,502 @@
+package com.ant1ven0m.bunkerping.core
+
+import com.wgtunnel.parser.crypto.Curve25519
+import com.wgtunnel.parser.crypto.Key
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import java.math.BigInteger
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+
+/**
+ * Проверка WARP-эндпоинтов настоящим WireGuard handshake initiation.
+ *
+ * Обычный ping/TCP до Cloudflare ничего не говорит о том, пропускает ли сеть
+ * конкретный UDP endpoint. Здесь строится корректный Noise_IKpsk2 initiation
+ * с ключами из конфига и ожидается handshake response (type 2).
+ */
+object WarpProbe {
+    val WARP_EDGES = listOf(
+        "162.159.195.1",
+        "188.114.96.1",
+        "188.114.97.1",
+        "188.114.98.1",
+        "188.114.99.1",
+        "162.159.192.1",
+        "162.159.192.2",
+        "162.159.193.1",
+    )
+    val WARP_PORTS = listOf(880, 2408, 500, 1701, 4500, 443)
+
+    data class Outcome(
+        val host: String,
+        val port: Int,
+        val ok: Boolean,
+        val rttMs: Double? = null,
+        val error: String? = null,
+    ) {
+        val endpoint: String get() = "$host:$port"
+    }
+
+    fun candidateEndpoints(currentEndpoint: String?): List<String> {
+        val out = LinkedHashSet<String>()
+        val current = currentEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+        if (current != null) {
+            val parts = ConfigTools.splitEndpoint(current)
+            val host = parts?.first
+            val port = parts?.second?.toIntOrNull()
+            if (host != null && port != null) {
+                out.add("$host:$port")
+                if (isWarpHost(host)) {
+                    for (p in WARP_PORTS) out.add("$host:$p")
+                }
+            }
+        }
+        // Сначала перебираем порты (880 и стандартные), затем все известные WARP-edge.
+        for (port in WARP_PORTS) {
+            for (edge in WARP_EDGES) out.add("$edge:$port")
+        }
+        return out.toList()
+    }
+
+    fun isWarpHost(host: String): Boolean =
+        host in WARP_EDGES || host.startsWith("162.159.19") || host.startsWith("162.159.20") ||
+            host.startsWith("188.114.9") || host == "engage.cloudflareclient.com"
+
+    /**
+     * Проверяет эндпоинты батчами. При [stopOnFirstSuccess] возвращает батч,
+     * в котором нашёлся хотя бы один рабочий endpoint (для быстрого подключения).
+     * Иначе проверяет все и возвращает полный список.
+     */
+    suspend fun probeEndpoints(
+        parsed: ParsedConfigInfo,
+        endpoints: List<String>,
+        timeoutMs: Int = 1100,
+        parallelism: Int = 8,
+        stopOnFirstSuccess: Boolean = false,
+        maxBatches: Int = Int.MAX_VALUE,
+        onProgress: (checked: Int, total: Int) -> Unit = { _, _ -> },
+    ): List<Outcome> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<Outcome>()
+        val batches = endpoints.chunked(parallelism.coerceAtLeast(1))
+        var batchIndex = 0
+        for (chunk in batches) {
+            if (batchIndex >= maxBatches) break
+            val batch = coroutineScope {
+                chunk.map { ep ->
+                    async {
+                        val parts = ConfigTools.splitEndpoint(ep)
+                        val host = parts?.first
+                        val port = parts?.second?.toIntOrNull()
+                        if (host == null || port == null) {
+                            Outcome(ep, 0, false, error = "Некорректный endpoint")
+                        } else {
+                            probe(parsed, host, port, timeoutMs)
+                        }
+                    }
+                }.awaitAll()
+            }
+            results.addAll(batch)
+            batchIndex++
+            onProgress(results.size, endpoints.size)
+            if (stopOnFirstSuccess && batch.any { it.ok }) break
+        }
+        results
+    }
+
+    suspend fun probe(
+        parsed: ParsedConfigInfo,
+        host: String,
+        port: Int,
+        timeoutMs: Int = 1100,
+    ): Outcome = withContext(Dispatchers.IO) {
+        try {
+            val iface = parsed.config.`interface`
+            val peer = parsed.config.peers.firstOrNull()
+                ?: return@withContext Outcome(host, port, false, error = "Нет peer")
+            val privateKey = Key.fromBase64(iface.privateKey).getBytes()
+            val peerPub = Key.fromBase64(peer.publicKey).getBytes()
+            val sender = SecureRandom().nextInt()
+            val now = System.currentTimeMillis()
+            val packet = WarpCrypto.buildInitiation(
+                privateKey = privateKey,
+                peerPublicKey = peerPub,
+                senderIndex = sender,
+                epochSeconds = now / 1000,
+                nanos = ((now % 1000) * 1_000_000).toInt(),
+            )
+            val address = InetSocketAddress(host, port)
+            val started = System.nanoTime()
+            DatagramSocket().use { socket ->
+                socket.soTimeout = timeoutMs
+                socket.connect(address)
+                socket.send(DatagramPacket(packet, packet.size, address))
+                val buf = ByteArray(512)
+                val response = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(response)
+                } catch (e: SocketTimeoutException) {
+                    return@withContext Outcome(host, port, false, error = "таймаут")
+                }
+                val rtt = (System.nanoTime() - started) / 1_000_000.0
+                if (response.length >= 92 && buf[0].toInt() == 2) {
+                    val receiver = (buf[8].toLong() and 0xFF) or
+                        ((buf[9].toLong() and 0xFF) shl 8) or
+                        ((buf[10].toLong() and 0xFF) shl 16) or
+                        ((buf[11].toLong() and 0xFF) shl 24)
+                    if (receiver.toInt() == sender) {
+                        Outcome(host, port, true, rttMs = rtt)
+                    } else {
+                        Outcome(host, port, false, error = "чужой ответ")
+                    }
+                } else {
+                    Outcome(host, port, false, error = "нет handshake response")
+                }
+            }
+        } catch (e: Exception) {
+            Outcome(host, port, false, error = e.javaClass.simpleName)
+        }
+    }
+}
+
+/** Минимальная реализация используемых в WireGuard примитивов (без внешних зависимостей). */
+internal object WarpCrypto {
+    private const val NOISE_CONSTRUCTION = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+    private const val WG_IDENTIFIER = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+    private const val LABEL_MAC1 = "mac1----"
+
+    fun buildInitiation(
+        privateKey: ByteArray,
+        peerPublicKey: ByteArray,
+        senderIndex: Int,
+        epochSeconds: Long,
+        nanos: Int,
+        reserved: ByteArray = ByteArray(3),
+        ephemeralPrivateKey: ByteArray? = null,
+    ): ByteArray {
+        require(privateKey.size == 32)
+        require(peerPublicKey.size == 32)
+        require(reserved.size == 3)
+        val localPub = x25519(privateKey, null)
+        val ephPriv = ephemeralPrivateKey ?: Key.generatePrivateKey().getBytes()
+        val ephPub = x25519(ephPriv, null)
+
+        var chainKey = Blake2s.hash(NOISE_CONSTRUCTION.toByteArray())
+        var hash = Blake2s.hash(chainKey + WG_IDENTIFIER.toByteArray())
+        hash = Blake2s.hash(hash + peerPublicKey)
+
+        chainKey = Kdf.kdf1(chainKey, ephPub)
+        hash = Blake2s.hash(hash + ephPub)
+
+        var shared = x25519(ephPriv, peerPublicKey)
+        var keys = Kdf.kdf2(chainKey, shared)
+        chainKey = keys.first
+        val staticEnc = ChaCha20Poly1305.seal(keys.second, ByteArray(12), localPub, hash)
+        hash = Blake2s.hash(hash + staticEnc)
+
+        shared = x25519(privateKey, peerPublicKey)
+        keys = Kdf.kdf2(chainKey, shared)
+        val tai = 0x400000000000000aL + epochSeconds
+        val timestamp = ByteArray(12)
+        for (i in 0 until 8) timestamp[i] = (tai ushr (56 - 8 * i)).toByte()
+        for (i in 0 until 4) timestamp[8 + i] = (nanos ushr (24 - 8 * i)).toByte()
+        val tsEnc = ChaCha20Poly1305.seal(keys.second, ByteArray(12), timestamp, hash)
+
+        val out = ByteArray(148)
+        out[0] = 1
+        System.arraycopy(reserved, 0, out, 1, 3)
+        out[4] = senderIndex.toByte()
+        out[5] = (senderIndex ushr 8).toByte()
+        out[6] = (senderIndex ushr 16).toByte()
+        out[7] = (senderIndex ushr 24).toByte()
+        System.arraycopy(ephPub, 0, out, 8, 32)
+        System.arraycopy(staticEnc, 0, out, 40, 48)
+        System.arraycopy(tsEnc, 0, out, 88, 28)
+
+        val mac1Key = Blake2s.hash(LABEL_MAC1.toByteArray() + peerPublicKey)
+        val mac1 = Blake2s.hash(out.copyOfRange(0, 116), key = mac1Key, outLen = 16)
+        System.arraycopy(mac1, 0, out, 116, 16)
+        // mac2 остаётся нулевыми 16 байтами (cookie не запрашивался).
+        return out
+    }
+
+    fun x25519(privateKey: ByteArray, publicKey: ByteArray?): ByteArray {
+        val out = ByteArray(32)
+        Curve25519.eval(out, 0, privateKey, publicKey)
+        return out
+    }
+}
+
+internal object Blake2s {
+    private val IV = intArrayOf(
+        0x6A09E667, 0xBB67AE85.toInt(), 0x3C6EF372, 0xA54FF53A.toInt(),
+        0x510E527F, 0x9B05688C.toInt(), 0x1F83D9AB, 0x5BE0CD19,
+    )
+    private val SIGMA = arrayOf(
+        intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        intArrayOf(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
+        intArrayOf(11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4),
+        intArrayOf(7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8),
+        intArrayOf(9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13),
+        intArrayOf(2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9),
+        intArrayOf(12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11),
+        intArrayOf(13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10),
+        intArrayOf(6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5),
+        intArrayOf(10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0),
+    )
+
+    fun hash(input: ByteArray, outLen: Int = 32, key: ByteArray = ByteArray(0)): ByteArray {
+        require(outLen in 1..32)
+        require(key.size <= 32)
+        val h = IV.copyOf()
+        h[0] = h[0] xor 0x01010000 xor (key.size shl 8) xor outLen
+
+        var offset = 0
+        var counter = 0L
+        if (key.isNotEmpty()) {
+            val block = ByteArray(64)
+            System.arraycopy(key, 0, block, 0, key.size)
+            if (input.isEmpty()) {
+                compress(h, block, 0, true, 64L)
+                return output(h, outLen)
+            }
+            compress(h, block, 0, false, 64L)
+            counter = 64
+        }
+        while (input.size - offset > 64) {
+            compress(h, input, offset, false, counter + 64)
+            offset += 64
+            counter += 64
+        }
+        val remaining = input.size - offset
+        val last = ByteArray(64)
+        if (remaining > 0) System.arraycopy(input, offset, last, 0, remaining)
+        compress(h, last, 0, true, counter + remaining)
+        return output(h, outLen)
+    }
+
+    private fun output(h: IntArray, outLen: Int): ByteArray {
+        val out = ByteArray(outLen)
+        for (i in 0 until outLen) {
+            out[i] = (h[i / 4] ushr (8 * (i % 4))).toByte()
+        }
+        return out
+    }
+
+    private fun compress(h: IntArray, block: ByteArray, off: Int, last: Boolean, t: Long) {
+        val m = IntArray(16)
+        for (i in 0 until 16) {
+            val p = off + i * 4
+            m[i] = (block.getOrZero(p)) or
+                (block.getOrZero(p + 1) shl 8) or
+                (block.getOrZero(p + 2) shl 16) or
+                (block.getOrZero(p + 3) shl 24)
+        }
+        val v = IntArray(16)
+        for (i in 0 until 8) {
+            v[i] = h[i]
+            v[i + 8] = IV[i]
+        }
+        v[12] = v[12] xor t.toInt()
+        v[13] = v[13] xor (t ushr 32).toInt()
+        if (last) v[14] = v[14].inv()
+        for (round in 0 until 10) {
+            val s = SIGMA[round]
+            g(v, 0, 4, 8, 12, m[s[0]], m[s[1]])
+            g(v, 1, 5, 9, 13, m[s[2]], m[s[3]])
+            g(v, 2, 6, 10, 14, m[s[4]], m[s[5]])
+            g(v, 3, 7, 11, 15, m[s[6]], m[s[7]])
+            g(v, 0, 5, 10, 15, m[s[8]], m[s[9]])
+            g(v, 1, 6, 11, 12, m[s[10]], m[s[11]])
+            g(v, 2, 7, 8, 13, m[s[12]], m[s[13]])
+            g(v, 3, 4, 9, 14, m[s[14]], m[s[15]])
+        }
+        for (i in 0 until 8) h[i] = h[i] xor v[i] xor v[i + 8]
+    }
+
+    private fun ByteArray.getOrZero(index: Int): Int =
+        if (index < size) this[index].toInt() and 0xFF else 0
+
+    private fun g(v: IntArray, a: Int, b: Int, c: Int, d: Int, x: Int, y: Int) {
+        v[a] = v[a] + v[b] + x
+        v[d] = Integer.rotateRight(v[d] xor v[a], 16)
+        v[c] = v[c] + v[d]
+        v[b] = Integer.rotateRight(v[b] xor v[c], 12)
+        v[a] = v[a] + v[b] + y
+        v[d] = Integer.rotateRight(v[d] xor v[a], 8)
+        v[c] = v[c] + v[d]
+        v[b] = Integer.rotateRight(v[b] xor v[c], 7)
+    }
+}
+
+internal object Kdf {
+    fun hmac(key: ByteArray, data: ByteArray): ByteArray {
+        var k = if (key.size > 64) Blake2s.hash(key) else key
+        val block = ByteArray(64)
+        System.arraycopy(k, 0, block, 0, k.size)
+        val ipad = ByteArray(64)
+        val opad = ByteArray(64)
+        for (i in 0 until 64) {
+            ipad[i] = (block[i].toInt() xor 0x36).toByte()
+            opad[i] = (block[i].toInt() xor 0x5c).toByte()
+        }
+        val inner = Blake2s.hash(ipad + data)
+        return Blake2s.hash(opad + inner)
+    }
+
+    fun kdf1(key: ByteArray, input: ByteArray): ByteArray {
+        val prk = hmac(key, input)
+        return hmac(prk, byteArrayOf(1))
+    }
+
+    fun kdf2(key: ByteArray, input: ByteArray): Pair<ByteArray, ByteArray> {
+        val prk = hmac(key, input)
+        val t0 = hmac(prk, byteArrayOf(1))
+        val t1 = hmac(prk, t0 + byteArrayOf(2))
+        return t0 to t1
+    }
+}
+
+internal object ChaCha20Poly1305 {
+    private val P = BigInteger.ONE.shiftLeft(130).subtract(BigInteger.valueOf(5))
+    private val MASK128 = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE)
+
+    fun seal(key: ByteArray, nonce: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        require(key.size == 32)
+        require(nonce.size == 12)
+        val polyKey = chachaBlock(key, 0, nonce).copyOfRange(0, 32)
+        val ciphertext = ByteArray(plaintext.size)
+        if (plaintext.isNotEmpty()) {
+            val stream = chachaXor(key, nonce, 1, plaintext)
+            System.arraycopy(stream, 0, ciphertext, 0, plaintext.size)
+        }
+        val macData = buildMacData(aad, ciphertext)
+        val tag = poly1305(polyKey, macData)
+        return ciphertext + tag
+    }
+
+    private fun chachaXor(key: ByteArray, nonce: ByteArray, startCounter: Int, input: ByteArray): ByteArray {
+        val out = ByteArray(input.size)
+        var counter = startCounter
+        var offset = 0
+        while (offset < input.size) {
+            val block = chachaBlock(key, counter, nonce)
+            val take = minOf(64, input.size - offset)
+            for (i in 0 until take) out[offset + i] = (input[offset + i].toInt() xor block[i].toInt()).toByte()
+            offset += take
+            counter++
+        }
+        return out
+    }
+
+    private fun chachaBlock(key: ByteArray, counter: Int, nonce: ByteArray): ByteArray {
+        val state = IntArray(16)
+        state[0] = 0x61707865
+        state[1] = 0x3320646E
+        state[2] = 0x79622D32
+        state[3] = 0x6B206574
+        for (i in 0 until 8) {
+            val p = i * 4
+            state[4 + i] = (key[p].toInt() and 0xFF) or
+                ((key[p + 1].toInt() and 0xFF) shl 8) or
+                ((key[p + 2].toInt() and 0xFF) shl 16) or
+                ((key[p + 3].toInt() and 0xFF) shl 24)
+        }
+        state[12] = counter
+        for (i in 0 until 3) {
+            val p = i * 4
+            state[13 + i] = (nonce[p].toInt() and 0xFF) or
+                ((nonce[p + 1].toInt() and 0xFF) shl 8) or
+                ((nonce[p + 2].toInt() and 0xFF) shl 16) or
+                ((nonce[p + 3].toInt() and 0xFF) shl 24)
+        }
+        val x = state.copyOf()
+        for (round in 0 until 10) {
+            quarter(x, 0, 4, 8, 12)
+            quarter(x, 1, 5, 9, 13)
+            quarter(x, 2, 6, 10, 14)
+            quarter(x, 3, 7, 11, 15)
+            quarter(x, 0, 5, 10, 15)
+            quarter(x, 1, 6, 11, 12)
+            quarter(x, 2, 7, 8, 13)
+            quarter(x, 3, 4, 9, 14)
+        }
+        val out = ByteArray(64)
+        for (i in 0 until 16) {
+            val v = x[i] + state[i]
+            out[i * 4] = v.toByte()
+            out[i * 4 + 1] = (v ushr 8).toByte()
+            out[i * 4 + 2] = (v ushr 16).toByte()
+            out[i * 4 + 3] = (v ushr 24).toByte()
+        }
+        return out
+    }
+
+    private fun quarter(x: IntArray, a: Int, b: Int, c: Int, d: Int) {
+        x[a] += x[b]; x[d] = Integer.rotateLeft(x[d] xor x[a], 16)
+        x[c] += x[d]; x[b] = Integer.rotateLeft(x[b] xor x[c], 12)
+        x[a] += x[b]; x[d] = Integer.rotateLeft(x[d] xor x[a], 8)
+        x[c] += x[d]; x[b] = Integer.rotateLeft(x[b] xor x[c], 7)
+    }
+
+    private fun buildMacData(aad: ByteArray, ciphertext: ByteArray): ByteArray {
+        val padAad = (16 - (aad.size % 16)) % 16
+        val padCt = (16 - (ciphertext.size % 16)) % 16
+        val out = ByteArray(aad.size + padAad + ciphertext.size + padCt + 16)
+        var p = 0
+        System.arraycopy(aad, 0, out, p, aad.size); p += aad.size + padAad
+        System.arraycopy(ciphertext, 0, out, p, ciphertext.size); p += ciphertext.size + padCt
+        putLe64(out, p, aad.size.toLong())
+        putLe64(out, p + 8, ciphertext.size.toLong())
+        return out
+    }
+
+    private fun poly1305(key: ByteArray, msg: ByteArray): ByteArray {
+        val rBytes = key.copyOfRange(0, 16)
+        rBytes[3] = (rBytes[3].toInt() and 15).toByte()
+        rBytes[7] = (rBytes[7].toInt() and 15).toByte()
+        rBytes[11] = (rBytes[11].toInt() and 15).toByte()
+        rBytes[15] = (rBytes[15].toInt() and 15).toByte()
+        rBytes[4] = (rBytes[4].toInt() and 252).toByte()
+        rBytes[8] = (rBytes[8].toInt() and 252).toByte()
+        rBytes[12] = (rBytes[12].toInt() and 252).toByte()
+        val r = leToBigInt(rBytes)
+        val s = leToBigInt(key.copyOfRange(16, 32))
+        var acc = BigInteger.ZERO
+        var offset = 0
+        while (offset < msg.size) {
+            val len = minOf(16, msg.size - offset)
+            val chunk = msg.copyOfRange(offset, offset + len)
+            val n = leToBigInt(chunk).add(BigInteger.ONE.shiftLeft(8 * len))
+            acc = acc.add(n).multiply(r).mod(P)
+            offset += len
+        }
+        val tag = acc.add(s).and(MASK128)
+        return bigIntToLe(tag, 16)
+    }
+
+    private fun leToBigInt(bytes: ByteArray): BigInteger {
+        val rev = bytes.reversedArray()
+        return BigInteger(1, rev)
+    }
+
+    private fun bigIntToLe(value: BigInteger, size: Int): ByteArray {
+        val raw = value.toByteArray() // big-endian, possibly with a leading sign byte
+        val out = ByteArray(size)
+        val srcLen = minOf(raw.size, size)
+        for (i in 0 until srcLen) {
+            out[i] = raw[raw.size - 1 - i]
+        }
+        return out
+    }
+
+    private fun putLe64(out: ByteArray, offset: Int, value: Long) {
+        for (i in 0 until 8) out[offset + i] = (value ushr (8 * i)).toByte()
+    }
+}

@@ -1,24 +1,18 @@
 package com.ant1ven0m.bunkerping.core
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 object Optimizer {
-    val WARP_EDGES = listOf(
-        "162.159.192.1", "162.159.193.1", "162.159.195.1",
-        "188.114.96.1", "188.114.97.1", "188.114.98.1", "188.114.99.1",
-        "162.159.192.2",
-    )
-    val WARP_PORTS = listOf(880, 2408, 443, 500, 1701, 4500)
+    val WARP_EDGES: List<String> get() = WarpProbe.WARP_EDGES
+    val WARP_PORTS: List<Int> get() = WarpProbe.WARP_PORTS
 
     suspend fun optimize(
         base: StoredConfig,
         profile: GameProfile,
         onProgress: (String) -> Unit = {},
-    ): OptimizationResult = coroutineScope {
+    ): OptimizationResult = withContext(Dispatchers.Default) {
         val parsed = ConfigTools.parse(base.raw)
 
         onProgress("Замер маршрута до цели ${profile.targets.firstOrNull() ?: "—"}…")
@@ -46,78 +40,58 @@ object Optimizer {
                 )
             )
         } else {
-            onProgress("Проверка ${WARP_EDGES.size} WARP-эндпоинтов…")
-            val edgeProbes = WARP_EDGES.map { edge ->
-                async(Dispatchers.IO) {
-                    edge to NetworkTester.testEdge(edge, 443, 2)
-                }
-            }.awaitAll()
-
-            val rankedEdges = edgeProbes
-                .filter { it.second.ok }
-                .sortedBy { it.second.avgMs ?: Double.MAX_VALUE }
-            val edgeOutcomes = edgeProbes.associate { it.first to it.second }
-            val preferredPort = parsed.port?.takeIf { it in WARP_PORTS } ?: 880
-
-            if (rankedEdges.isNotEmpty()) {
-                rankedEdges.take(3).forEach { (edge, rtt) ->
-                    val endpoint = "$edge:$preferredPort"
-                    val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(base.raw, endpoint), 15)
-                    candidates.add(
-                        CandidateResult(
-                            endpoint = endpoint,
-                            edgeHost = edge,
-                            rtt = rtt,
-                            rawConfig = raw,
-                            name = "${base.name} · auto",
-                        )
+            val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint)
+            onProgress("Проверка WARP настоящим рукопожатием: ${endpoints.size} вариантов…")
+            val outcomes = WarpProbe.probeEndpoints(
+                parsed = parsed,
+                endpoints = endpoints,
+                timeoutMs = 1100,
+                parallelism = 8,
+                stopOnFirstSuccess = false,
+                onProgress = { checked, total ->
+                    onProgress("Проверка WARP (handshake): $checked/$total…")
+                },
+            )
+            val working = outcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
+            working.take(4).forEach { o ->
+                val endpoint = o.endpoint
+                val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(base.raw, endpoint), 15)
+                val rtt = PingResult(
+                    target = endpoint,
+                    host = o.host,
+                    port = o.port,
+                    avgMs = o.rttMs,
+                    minMs = o.rttMs,
+                    maxMs = o.rttMs,
+                    jitterMs = 0.0,
+                    lossPct = 0,
+                    method = "WG-handshake",
+                )
+                candidates.add(
+                    CandidateResult(
+                        endpoint = endpoint,
+                        edgeHost = o.host,
+                        rtt = rtt,
+                        rawConfig = raw,
+                        name = "${base.name} · auto",
                     )
-                }
-                // Если в исходнике нестандартный порт, добавляем стандартные для лучшего edge.
-                if (parsed.port != null && parsed.port !in WARP_PORTS) {
-                    val bestEdge = rankedEdges.first().first
-                    val bestRtt = rankedEdges.first().second
-                    listOf(880, 2408).forEach { port ->
-                        val endpoint = "$bestEdge:$port"
-                        val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(base.raw, endpoint), 15)
-                        candidates.add(
-                            CandidateResult(
-                                endpoint = endpoint,
-                                edgeHost = bestEdge,
-                                rtt = bestRtt,
-                                rawConfig = raw,
-                                name = "${base.name} · auto",
-                            )
-                        )
-                    }
-                }
+                )
             }
-
-            // Текущий endpoint пользователя тоже участвует в сравнении.
-            if (parsed.endpoint != null && parsed.host != null && edgeOutcomes[parsed.host] != null) {
-                val rtt = edgeOutcomes[parsed.host]!!
-                val ep = parsed.endpoint
-                if (candidates.none { it.endpoint == ep }) {
-                    candidates.add(
-                        CandidateResult(
-                            endpoint = ep,
-                            edgeHost = parsed.host,
-                            rtt = rtt,
-                            rawConfig = ConfigTools.withKeepalive(base.raw, 15),
-                            name = "${base.name} · auto",
-                        )
-                    )
-                }
-            }
-
             if (candidates.isEmpty()) {
-                val fallbackRtt = NetworkTester.testHost(parsed.host ?: "1.1.1.1", 443, 2)
-                val ep = parsed.endpoint ?: "162.159.192.1:880"
+                val ep = parsed.endpoint ?: "162.159.195.1:2408"
+                val host = parsed.host ?: "162.159.195.1"
+                val port = parsed.port ?: 2408
+                val failed = outcomes.firstOrNull { it.endpoint == ep }
                 candidates.add(
                     CandidateResult(
                         endpoint = ep,
-                        edgeHost = parsed.host ?: "162.159.192.1",
-                        rtt = fallbackRtt,
+                        edgeHost = host,
+                        rtt = PingResult(
+                            target = ep, host = host, port = port,
+                            avgMs = null, minMs = null, maxMs = null, jitterMs = null,
+                            lossPct = 100, method = "WG-handshake",
+                            error = failed?.error ?: "нет ответа",
+                        ),
                         rawConfig = ConfigTools.withKeepalive(base.raw, 15),
                         name = "${base.name} · auto",
                     )
@@ -149,7 +123,5 @@ object Optimizer {
         )
     }
 
-    fun isWarpEdge(host: String): Boolean =
-        host in WARP_EDGES || host.startsWith("162.159.19") || host.startsWith("162.159.20") ||
-            host.startsWith("188.114.9") || host == "engage.cloudflareclient.com"
+    fun isWarpEdge(host: String): Boolean = WarpProbe.isWarpHost(host)
 }

@@ -852,7 +852,9 @@ class MainActivity : Activity() {
     private fun doConnect(cfg: StoredConfig) {
         setProgress("Подключение: ${cfg.name}…")
         uiScope.launch {
-            val res = Core.connect(cfg)
+            val res = Core.connect(cfg) { msg ->
+                runOnUiThread { setProgress(msg) }
+            }
             setProgress("")
             res.onFailure { alert("Не удалось подключиться", it.message ?: "Ошибка VPN") }
         }

@@ -19,7 +19,7 @@ import java.util.UUID
  * Ключи создаются на устройстве и никуда не отправляются, кроме публичного ключа в API WARP.
  */
 object WarpApi {
-    suspend fun register(edgeHost: String = "162.159.192.1", port: Int = 880): Result<StoredConfig> =
+    suspend fun register(edgeHost: String = "162.159.195.1", port: Int = 2408): Result<StoredConfig> =
         withContext(Dispatchers.IO) {
             try {
                 // Чистая реализация Curve25519 из парсера wgtunnel — работает на всех API без провайдера X25519.

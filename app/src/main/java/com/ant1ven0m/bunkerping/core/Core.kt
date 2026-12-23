@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -210,30 +211,131 @@ object Core {
             }
         }
 
-    suspend fun connect(config: StoredConfig): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun connect(
+        config: StoredConfig,
+        onProgress: (String) -> Unit = {},
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         _busy.value = true
         try {
             val parsed = ConfigTools.parse(config.raw)
-            if (backend.status.value.activeTunnels.isNotEmpty()) {
-                backend.stopAllActiveTunnels()
-            }
-            val model = TunnelModel(TUNNEL_ID, config.name)
-            activeModel = model
-            val result = backend.start(model, BackendMode.Vpn(parsed.config))
-            if (result.isSuccess) {
-                selectConfig(config.id)
-                Result.success(Unit)
+            val isWarp = parsed.host != null && WarpProbe.isWarpHost(parsed.host)
+            if (isWarp) {
+                connectWarp(config, parsed, onProgress)
             } else {
-                val err = result.exceptionOrNull()
-                Result.failure(IllegalStateException(
-                    err?.let { ConfigTools.formatError(it) } ?: "Не удалось запустить VPN"
-                ))
+                onProgress("Подключение: ${config.name}…")
+                val started = startTunnel(config, config.raw)
+                if (started.isSuccess) selectConfig(config.id)
+                started
             }
         } catch (e: Exception) {
             Result.failure(IllegalStateException(ConfigTools.formatError(e)))
         } finally {
             _busy.value = false
         }
+    }
+
+    private suspend fun startTunnel(config: StoredConfig, raw: String): Result<Unit> {
+        val parsed = ConfigTools.parse(raw)
+        if (backend.status.value.activeTunnels.isNotEmpty()) {
+            backend.stopAllActiveTunnels()
+        }
+        val model = TunnelModel(TUNNEL_ID, config.name)
+        activeModel = model
+        val result = backend.start(model, BackendMode.Vpn(parsed.config))
+        return if (result.isSuccess) {
+            Result.success(Unit)
+        } else {
+            val err = result.exceptionOrNull()
+            Result.failure(IllegalStateException(
+                err?.let { ConfigTools.formatError(it) } ?: "Не удалось запустить VPN"
+            ))
+        }
+    }
+
+    private suspend fun awaitHealthy(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val st = backend.status.value.activeTunnels[TUNNEL_ID]?.transportState
+            when (st) {
+                is Tunnel.State.Up.Healthy -> return true
+                is Tunnel.State.Up.HandshakeFailure -> return false
+                null, Tunnel.State.Down -> return false
+                else -> Unit
+            }
+            delay(120)
+        }
+        return false
+    }
+
+    private suspend fun connectWarp(
+        config: StoredConfig,
+        parsed: ParsedConfigInfo,
+        onProgress: (String) -> Unit,
+    ): Result<Unit> {
+        val allCandidates = WarpProbe.candidateEndpoints(parsed.endpoint)
+        onProgress("Проверка WARP-рукопожатием…")
+        val probeOutcomes = WarpProbe.probeEndpoints(
+            parsed = parsed,
+            endpoints = allCandidates,
+            timeoutMs = 1000,
+            parallelism = 12,
+            stopOnFirstSuccess = true,
+            maxBatches = 4,
+            onProgress = { checked, total ->
+                onProgress("Проверка WARP-эндпоинтов: $checked/$total…")
+            },
+        )
+        val working = probeOutcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
+        val ordered = LinkedHashSet<String>()
+        working.forEach { ordered.add(it.endpoint) }
+        // Если быстрый handshake-probe ничего не нашёл, всё равно пробуем несколько
+        // наиболее вероятных эндпоинтов туннелем (иногда UDP-проба блокируется иначе).
+        allCandidates.take(if (working.isEmpty()) 4 else 6).forEach { ordered.add(it) }
+        val attempts = ordered.take(6)
+        var lastError: String? = null
+
+        for ((index, endpoint) in attempts.withIndex()) {
+            onProgress("WARP ${index + 1}/${attempts.size}: $endpoint…")
+            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(config.raw, endpoint), 15)
+            val start = startTunnel(config, raw)
+            if (start.isFailure) {
+                val msg = start.exceptionOrNull()?.message ?: "ошибка запуска"
+                lastError = msg
+                if (msg.contains("Permission", ignoreCase = true) ||
+                    msg.contains("Unauthorized", ignoreCase = true)
+                ) {
+                    return Result.failure(IllegalStateException(msg))
+                }
+                continue
+            }
+            val healthy = awaitHealthy(if (working.isNotEmpty()) 3500 else 3000)
+            if (healthy) {
+                val updated = config.copy(
+                    raw = raw,
+                    endpoint = endpoint,
+                    kind = ConfigTools.configKind(raw),
+                )
+                updateStoredConfig(updated)
+                selectConfig(config.id)
+                onProgress("")
+                return Result.success(Unit)
+            }
+            lastError = "нет рукопожатия"
+            runCatching { backend.stopAllActiveTunnels() }
+        }
+        runCatching { backend.stopAllActiveTunnels() }
+        activeModel = null
+        val suffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        return Result.failure(IllegalStateException(
+            "WARP не ответил на рукопожатие$suffix. Проверьте сеть или переключите Wi-Fi/мобильный интернет."
+        ))
+    }
+
+    private fun updateStoredConfig(updated: StoredConfig) {
+        val list = _configs.value
+        val exists = list.any { it.id == updated.id }
+        _configs.value = if (exists) list.map { if (it.id == updated.id) updated else it } else list + updated
+        store.saveConfigs(_configs.value)
     }
 
     suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
