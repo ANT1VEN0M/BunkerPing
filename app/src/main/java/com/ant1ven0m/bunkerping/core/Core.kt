@@ -347,6 +347,31 @@ object Core {
         }
     }
 
+    /** Переподключает активный VPN, чтобы применить новые настройки раздельного туннеля. */
+    suspend fun reapplySplitAndReconnect(onProgress: (String) -> Unit = {}): Result<Unit> {
+        if (_busy.value || autoHandlingNetwork) {
+            return Result.failure(IllegalStateException("Подождите, идёт другая операция"))
+        }
+        val wasMasque = _activeName.value?.startsWith("WARP MASQUE") == true
+        autoHandlingNetwork = true
+        try {
+            postNotice("Переподключение для применения маршрутизации…")
+            doDisconnect()
+            val res = if (wasMasque) {
+                connectMasqueOnly(onProgress)
+            } else {
+                val cfg = selectedConfig()
+                    ?: return Result.failure(IllegalStateException("Нет выбранного конфига"))
+                connect(cfg, onProgress)
+            }
+            if (res.isSuccess) postNotice("Маршрутизация применена")
+            else postNotice("Не удалось переподключиться: ${res.exceptionOrNull()?.message ?: "проверьте сеть"}")
+            return res
+        } finally {
+            autoHandlingNetwork = false
+        }
+    }
+
     /** Поднимает упавший туннель: переподбор под игру + подключение. */
     private suspend fun recoverTunnel() {
         val profile = selectedProfile()

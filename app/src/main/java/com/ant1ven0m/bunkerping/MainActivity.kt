@@ -1197,26 +1197,38 @@ class MainActivity : Activity() {
         }
     }
 
-    private data class InstalledApp(val packageName: String, val label: String)
+    private data class InstalledApp(
+        val packageName: String,
+        val label: String,
+        val isSystem: Boolean,
+        val icon: android.graphics.drawable.Drawable? = null,
+    )
 
     private fun loadInstalledApps(): List<InstalledApp> {
         val pm = packageManager
-        val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = runCatching {
-            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        val apps = runCatching {
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
         }.getOrDefault(emptyList())
-        val map = LinkedHashMap<String, String>()
-        for (ri in resolved) {
-            val pkg = ri.activityInfo?.packageName ?: continue
-            if (pkg == packageName || pkg !in map) {
-                if (pkg == packageName) continue
-                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
-                map[pkg] = label.ifBlank { pkg }
-            }
+        val result = ArrayList<InstalledApp>(apps.size)
+        for (ai in apps) {
+            val pkg = ai.packageName ?: continue
+            if (pkg == packageName) continue
+            val label = runCatching { ai.loadLabel(pm).toString() }.getOrDefault(pkg)
+                .ifBlank { pkg }
+            val system = (ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (ai.flags and android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            val icon = runCatching { ai.loadIcon(pm) }.getOrNull()
+            result.add(InstalledApp(pkg, label, system, icon))
         }
         val collator = Collator.getInstance()
-        return map.map { InstalledApp(it.key, it.value) }
-            .sortedWith { a, b -> collator.compare(a.label, b.label) }
+        // Пользовательские приложения сверху, системные — ниже; внутри групп по алфавиту.
+        return result.sortedWith { a, b ->
+            if (a.isSystem != b.isSystem) {
+                if (a.isSystem) 1 else -1
+            } else {
+                collator.compare(a.label, b.label)
+            }
+        }
     }
 
     private fun showRoutingDialog() {
@@ -1285,7 +1297,29 @@ class MainActivity : Activity() {
         }
         body.addView(group)
 
+        data class Row(val row: View, val check: CheckBox, val app: InstalledApp)
+        val rows = mutableListOf<Row>()
+        var cachedApps: List<InstalledApp> = emptyList()
+        val checkRefresh = mutableListOf<() -> Unit>()
         val selected = Core.splitPackages.value.toMutableSet()
+        val selectedInfo = TextView(this).apply {
+            style(11.5f, COL_MUTED)
+            setPadding(0, dp(2), 0, dp(6))
+            visibility = if (initialMode == SplitMode.ALL) View.GONE else View.VISIBLE
+        }
+        fun updateSelectedInfo() {
+            selectedInfo.text = "Выбрано: ${selected.size}"
+        }
+        updateSelectedInfo()
+        body.addView(selectedInfo)
+
+        val bulkRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = if (initialMode == SplitMode.ALL) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
         val search = EditText(this).apply {
             hint = "Поиск приложения…"
             textSize = 13.5f
@@ -1301,6 +1335,35 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(8); topMargin = dp(4) }
         }
         body.addView(search)
+
+        fun refreshChecks() {
+            checkRefresh.forEach { it() }
+            updateSelectedInfo()
+        }
+        fun visibleApps(): List<InstalledApp> {
+            val q = search.text?.toString()?.trim()?.lowercase() ?: ""
+            return if (q.isEmpty()) cachedApps else cachedApps.filter {
+                it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+            }
+        }
+        val btnSelectAll = smallChip("Выбрать все")
+        val btnClear = smallChip("Снять")
+        bulkRow.addView(btnSelectAll.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                visibleApps().forEach { selected.add(it.packageName) }
+                refreshChecks()
+            }
+        })
+        bulkRow.addView(btnClear.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(8) }
+            setOnClickListener {
+                visibleApps().forEach { selected.remove(it.packageName) }
+                refreshChecks()
+            }
+        })
+        body.addView(bulkRow)
 
         val allHint = TextView(this).apply {
             text = "При режиме «Весь трафик» через VPN идут все приложения — выбирать ничего не нужно."
@@ -1322,17 +1385,20 @@ class MainActivity : Activity() {
         }
         appsBox.addView(loading)
 
-        val rowUpdater = mutableListOf<Pair<View, String>>()
         fun applyFilter(query: String) {
             val q = query.trim().lowercase()
-            rowUpdater.forEach { (row, text) ->
-                row.visibility = if (q.isEmpty() || text.lowercase().contains(q)) View.VISIBLE else View.GONE
+            rows.forEach { r ->
+                val hit = q.isEmpty() || r.app.label.lowercase().contains(q) ||
+                    r.app.packageName.lowercase().contains(q)
+                r.row.visibility = if (hit) View.VISIBLE else View.GONE
             }
         }
         fun updateModeUi(mode: SplitMode) {
             val all = mode == SplitMode.ALL
             search.visibility = if (all) View.GONE else View.VISIBLE
             appsBox.visibility = if (all) View.GONE else View.VISIBLE
+            selectedInfo.visibility = if (all) View.GONE else View.VISIBLE
+            bulkRow.visibility = if (all) View.GONE else View.VISIBLE
             allHint.visibility = if (all) View.VISIBLE else View.GONE
             if (all) {
                 search.text.clear()
@@ -1355,7 +1421,10 @@ class MainActivity : Activity() {
 
         uiScope.launch {
             val apps = withContext(Dispatchers.IO) { loadInstalledApps() }
+            cachedApps = apps
             appsBox.removeAllViews()
+            rows.clear()
+            checkRefresh.clear()
             if (apps.isEmpty()) {
                 appsBox.addView(TextView(this@MainActivity).apply {
                     text = "Установленные приложения не найдены"
@@ -1363,21 +1432,46 @@ class MainActivity : Activity() {
                     setPadding(0, dp(8), 0, dp(8))
                 })
             } else {
+                val iconSize = dp(24)
                 apps.forEach { app ->
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(2), 0, dp(2))
+                        isClickable = true
+                        setOnClickListener { }
+                    }
+                    val iv = android.widget.ImageView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
+                            .apply { marginEnd = dp(10) }
+                        setImageDrawable(app.icon)
+                        alpha = if (app.isSystem) 0.85f else 1f
+                    }
                     val cb = CheckBox(this@MainActivity).apply {
-                        text = app.label
+                        text = if (app.isSystem) "${app.label} · системное" else app.label
                         textSize = 13.5f
                         setTextColor(COL_TEXT)
                         isChecked = app.packageName in selected
-                        setPadding(dp(2), dp(6), dp(2), dp(6))
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(6), 0, dp(6))
                         setOnCheckedChangeListener { _, checked ->
                             if (checked) selected.add(app.packageName) else selected.remove(app.packageName)
+                            updateSelectedInfo()
                         }
                     }
-                    appsBox.addView(cb)
-                    rowUpdater.add(cb to "${app.label} ${app.packageName}")
+                    row.addView(iv)
+                    row.addView(cb, LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    ))
+                    row.setOnClickListener { cb.toggle() }
+                    checkRefresh.add {
+                        cb.isChecked = app.packageName in selected
+                    }
+                    appsBox.addView(row)
+                    rows.add(Row(row, cb, app))
                 }
                 applyFilter(search.text?.toString() ?: "")
+                updateSelectedInfo()
             }
         }
 
@@ -1401,9 +1495,21 @@ class MainActivity : Activity() {
                     return@setOnClickListener
                 }
                 Core.saveSplitTunnel(mode, selected.toSet())
-                val suffix = if (Core.isVpnUp()) " · применится после переподключения" else ""
-                toast("Маршрутизация сохранена$suffix")
                 dialog.dismiss()
+                if (Core.isVpnUp()) {
+                    toast("Маршрутизация сохранена · переподключаю VPN…")
+                    uiScope.launch {
+                        setProgress("Применение маршрутизации…")
+                        val res = Core.reapplySplitAndReconnect { msg ->
+                            runOnUiThread { setProgress(msg) }
+                        }
+                        setProgress("")
+                        res.onSuccess { toast("Маршрутизация применена") }
+                        res.onFailure { toast(it.message ?: "Не удалось переподключиться") }
+                    }
+                } else {
+                    toast("Маршрутизация сохранена")
+                }
             }
         })
         root.addView(row)
@@ -1415,6 +1521,14 @@ class MainActivity : Activity() {
             setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         dialog.show()
+    }
+
+    private fun smallChip(text: String): TextView = TextView(this).apply {
+        this.text = text
+        style(12f, COL_TEXT, true)
+        gravity = Gravity.CENTER
+        background = rounded(COL_BG, COL_BORDER, 12)
+        setPadding(dp(8), dp(8), dp(8), dp(8))
     }
 
     private fun showReportDialog(title: String, message: String, copyable: Boolean) {
