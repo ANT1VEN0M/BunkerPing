@@ -7,11 +7,15 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -19,6 +23,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -63,6 +68,7 @@ class MainActivity : Activity() {
     private var lastResultShown: OptimizationResult? = null
     private var lastSnapshot: StateSnapshot? = null
     private var progressMessage: String = ""
+    private var configsKey: String? = null
 
     private val openDocRequest = 1001
     private val vpnRequest = 1002
@@ -70,14 +76,16 @@ class MainActivity : Activity() {
 
     companion object {
         private val COL_BG = Color.parseColor("#050506")
-        private val COL_BAR = Color.parseColor("#0B0B0D")
-        private val COL_CARD = Color.parseColor("#121216")
-        private val COL_CARD_SEL = Color.parseColor("#260B0D")
-        private val COL_BORDER = Color.parseColor("#26262C")
-        private val COL_ACCENT = Color.parseColor("#E11D2E")
-        private val COL_ACCENT_SOFT = Color.parseColor("#3A1015")
+        private val COL_BAR = Color.parseColor("#09090B")
+        private val COL_CARD = Color.parseColor("#101014")
+        private val COL_CARD_SEL = Color.parseColor("#200C10")
+        private val COL_SURFACE = Color.parseColor("#17171C")
+        private val COL_BORDER = Color.parseColor("#24242B")
+        private val COL_ACCENT = Color.parseColor("#FF2E3F")
+        private val COL_ACCENT_SOFT = Color.parseColor("#2A0D11")
+        private val COL_ACCENT_LINE = Color.parseColor("#6B1820")
         private val COL_TEXT = Color.parseColor("#F4F4F5")
-        private val COL_MUTED = Color.parseColor("#9A9AA3")
+        private val COL_MUTED = Color.parseColor("#8B8B94")
         private val COL_WARN = Color.parseColor("#FFB020")
     }
 
@@ -152,11 +160,12 @@ class MainActivity : Activity() {
         text = label
         isAllCaps = false
         textSize = 15f
+        letterSpacing = 0.02f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setTextColor(Color.WHITE)
-        background = rounded(COL_ACCENT, null, 14)
-        minHeight = dp(50)
-        setPadding(dp(16), dp(10), dp(16), dp(10))
+        background = rounded(COL_ACCENT, null, 18)
+        minHeight = dp(52)
+        setPadding(dp(18), dp(10), dp(18), dp(10))
         stateListAnimator = null
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -167,24 +176,29 @@ class MainActivity : Activity() {
         text = label
         isAllCaps = false
         textSize = 14f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setTextColor(COL_TEXT)
-        background = rounded(Color.parseColor("#1A1A20"), COL_BORDER, 12)
-        minHeight = dp(46)
-        setPadding(dp(12), dp(8), dp(12), dp(8))
+        background = rounded(COL_SURFACE, COL_BORDER, 16)
+        minHeight = dp(48)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
         stateListAnimator = null
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
     }
 
-    private fun rowButton(label: String, primary: Boolean = false): Button =
-        (if (primary) primaryButton(label) else secondaryButton(label)).apply {
-            textSize = 13.5f
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
-                marginEnd = dp(4)
-                marginStart = dp(4)
-            }
+    private fun accentGhostButton(label: String): Button = secondaryButton(label).apply {
+        setTextColor(COL_ACCENT)
+        background = rounded(COL_ACCENT_SOFT, COL_ACCENT_LINE, 16)
+    }
+
+    private fun rowify(button: Button): Button = button.apply {
+        textSize = 13.5f
+        layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            marginEnd = dp(4)
+            marginStart = dp(4)
         }
+    }
 
     private fun buttonRow(vararg buttons: Button): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -196,9 +210,15 @@ class MainActivity : Activity() {
 
     private fun sectionTitle(text: String): TextView = TextView(this).apply {
         this.text = text.uppercase()
-        style(12f, COL_MUTED, true)
-        letterSpacing = 0.12f
-        setPadding(dp(2), dp(18), 0, dp(8))
+        style(11.5f, COL_MUTED, true)
+        letterSpacing = 0.16f
+        setPadding(dp(4), dp(20), 0, dp(8))
+    }
+
+    private fun card(radiusDp: Int = 20): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(COL_CARD, COL_BORDER, radiusDp)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
     }
 
     private fun buildUi() {
@@ -210,45 +230,95 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(COL_BG)
             isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(24))
+            setPadding(dp(18), dp(14), dp(18), dp(28))
         }
         scroll.addView(content)
 
-        // Шапка
-        content.addView(TextView(this).apply {
-            text = "BunkerPing"
-            style(26f, COL_ACCENT, true)
+        // Шапка: логотип, название проекта и компактное меню
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(16))
+        }
+        header.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_logo_mark)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         })
-        content.addView(TextView(this).apply {
-            text = "WARP · AmneziaWG · MASQUE · низкий пинг"
-            style(12f, COL_MUTED)
-            setPadding(0, dp(2), 0, dp(12))
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val brand = SpannableString("BunkerPing").apply {
+            setSpan(ForegroundColorSpan(COL_TEXT), 0, 6, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(ForegroundColorSpan(COL_ACCENT), 6, 10, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        titles.addView(TextView(this).apply {
+            text = brand
+            style(24f, COL_TEXT, true)
+            letterSpacing = -0.02f
+            includeFontPadding = false
         })
+        titles.addView(TextView(this).apply {
+            text = "WARP · MASQUE · низкий пинг"
+            style(11f, COL_MUTED)
+            setPadding(0, dp(3), 0, 0)
+            includeFontPadding = false
+        })
+        header.addView(titles)
+        header.addView(TextView(this).apply {
+            text = "⋯"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(COL_TEXT)
+            background = rounded(COL_SURFACE, COL_BORDER, 20)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            stateListAnimator = null
+            contentDescription = "Ещё"
+            setOnClickListener { showMoreMenu() }
+        })
+        content.addView(header)
 
         // Статус
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD, COL_BORDER)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#1C0E12"), COL_CARD)
+            ).apply {
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), COL_BORDER)
+            }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        statusText = TextView(this).apply { text = "Отключено"; style(18f, COL_TEXT, true) }
+        statusCard.addView(TextView(this).apply {
+            text = "СТАТУС"
+            style(10f, COL_MUTED, true)
+            letterSpacing = 0.16f
+        })
+        statusText = TextView(this).apply {
+            text = "Отключено"
+            style(23f, COL_TEXT, true)
+            setPadding(0, dp(4), 0, 0)
+        }
         statusDetail = TextView(this).apply {
-            text = "Сеть: проверка…"; style(12f, COL_MUTED); setPadding(0, dp(4), 0, 0)
+            text = "Сеть: проверка…"
+            style(12f, COL_MUTED)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(4), 0, 0)
         }
         statusCard.addView(statusText)
         statusCard.addView(statusDetail)
         content.addView(statusCard)
 
         // Профиль игры
-        content.addView(sectionTitle("Профиль игры"))
-        val profileCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD, COL_BORDER)
-            setPadding(dp(12), dp(10), dp(12), dp(12))
-        }
+        content.addView(sectionTitle("Профиль"))
+        val profileCard = card()
+        profileCard.setPadding(dp(14), dp(10), dp(14), dp(14))
         profilesSpinner = Spinner(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -256,22 +326,15 @@ class MainActivity : Activity() {
         }
         profileCard.addView(profilesSpinner)
         targetsText = TextView(this).apply {
-            style(11f, COL_MUTED)
-            setPadding(dp(4), dp(4), dp(4), dp(8))
+            style(11.5f, COL_MUTED)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(4), dp(2), dp(4), dp(12))
         }
         profileCard.addView(targetsText)
-        profileCard.addView(buttonRow(
-            rowButton("Изменить цели").apply { setOnClickListener { editProfileTargets() } },
-            rowButton("Замерить пинг").apply { setOnClickListener { measurePing() } }
-        ))
-        profileCard.addView(buttonRow(
-            rowButton("Автоподбор под профиль", true).apply {
-                setOnClickListener { runOptimize() }
-            }
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+        profileCard.addView(accentGhostButton("Автоподбор под профиль").apply {
+            minHeight = dp(48)
+            textSize = 14f
+            setOnClickListener { runOptimize() }
         })
         content.addView(profileCard)
 
@@ -279,53 +342,47 @@ class MainActivity : Activity() {
         content.addView(sectionTitle("Конфиги"))
         configsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(configsBox)
+        content.addView(buttonRow(
+            rowify(accentGhostButton("WARP бесплатно")).apply { setOnClickListener { registerWarp() } },
+            rowify(secondaryButton("Импорт")).apply { setOnClickListener { showImportMenu() } }
+        ).apply { setPadding(0, dp(4), 0, 0) })
 
-        content.addView(buttonRow(
-            rowButton("Импорт файла").apply { setOnClickListener { pickFile() } },
-            rowButton("Из буфера").apply { setOnClickListener { importFromClipboard() } }
-        ))
-        content.addView(buttonRow(
-            rowButton("WARP бесплатно", true).apply { setOnClickListener { registerWarp() } },
-            rowButton("Удалить").apply { setOnClickListener { deleteSelected() } }
-        ))
-        content.addView(buttonRow(
-            rowButton("Диагностика WARP").apply { setOnClickListener { runDiagnostics() } },
-            rowButton("MASQUE TCP 443").apply { setOnClickListener { connectMasqueOnly() } }
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(4) }
-        })
-
-        // Результат автоподбора
-        content.addView(sectionTitle("Результат автоподбора"))
-        resultBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Результат автоподбора (показывается только после подбора)
+        resultBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(16), 0, 0)
+        }
         content.addView(resultBox)
 
         content.addView(TextView(this).apply {
-            text = "Конфиги и профили хранятся только на устройстве и зашифрованы (AES-256-GCM, Android Keystore). Телеметрии нет. При регистрации WARP в Cloudflare уходит только публичный ключ, созданный на телефоне."
-            style(11f, COL_MUTED)
-            setPadding(dp(2), dp(18), dp(2), 0)
+            text = "Конфиги и профили хранятся только на устройстве и зашифрованы (AES-256-GCM, Android Keystore). Телеметрии нет."
+            style(10.5f, COL_MUTED)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(4), dp(22), dp(4), 0)
         })
 
         // Нижняя панель с кнопкой подключения — всегда на экране
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_BAR)
-            setPadding(dp(16), dp(8), dp(16), dp(10))
+            setPadding(dp(18), dp(10), dp(18), dp(12))
         }
         busyText = TextView(this).apply {
             visibility = View.GONE
             style(12f, COL_TEXT)
-            setPadding(dp(2), 0, dp(2), dp(6))
+            setPadding(dp(4), 0, dp(4), dp(6))
         }
         connectHint = TextView(this).apply {
             style(11f, COL_MUTED)
-            setPadding(dp(2), 0, dp(2), dp(6))
+            setPadding(dp(4), 0, dp(4), dp(8))
+            maxLines = 2
         }
         connectButton = primaryButton("ПОДКЛЮЧИТЬ VPN").apply {
-            minHeight = dp(54)
+            minHeight = dp(56)
             textSize = 15.5f
+            letterSpacing = 0.04f
+            background = rounded(COL_ACCENT, null, 28)
             setOnClickListener { toggleConnect() }
         }
         bottomBar.addView(busyText)
@@ -339,6 +396,43 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         setContentView(rootView)
+    }
+
+    private fun showImportMenu() {
+        val items = arrayOf("Файл .conf", "Из буфера обмена")
+        AlertDialog.Builder(this)
+            .setTitle("Импорт конфига")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> pickFile()
+                    1 -> importFromClipboard()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun showMoreMenu() {
+        val items = arrayOf(
+            "Диагностика WARP",
+            "MASQUE TCP 443",
+            "Замерить пинг",
+            "Изменить цели профиля",
+            "Удалить выбранный конфиг",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Ещё")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> runDiagnostics()
+                    1 -> connectMasqueOnly()
+                    2 -> measurePing()
+                    3 -> editProfileTargets()
+                    4 -> deleteSelected()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
     }
 
     private fun observeState() {
@@ -427,24 +521,31 @@ class MainActivity : Activity() {
             else -> "Сначала импортируйте конфиг или создайте WARP"
         }
 
-        // Конфиги
-        configsBox.removeAllViews()
-        if (s.configs.isEmpty()) {
-            configsBox.addView(TextView(this).apply {
-                text = "Конфигов пока нет. Нажмите «WARP бесплатно» или импортируйте .conf."
-                style(12f, COL_MUTED)
-                setPadding(dp(2), dp(4), dp(2), dp(8))
-            })
-        } else {
-            s.configs.forEach { cfg ->
+        // Конфиги: перестраиваем список только при изменении набора/выбора
+        val key = s.selectedId + "|" + s.configs.joinToString(";") {
+            "${it.id}:${it.name}:${it.kind}:${it.endpoint}:${it.source}"
+        }
+        if (configsKey != key) {
+            configsKey = key
+            configsBox.removeAllViews()
+            if (s.configs.isEmpty()) {
+                configsBox.addView(TextView(this).apply {
+                    text = "Конфигов пока нет. Нажмите «WARP бесплатно» или «Импорт»."
+                    style(12f, COL_MUTED)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(dp(4), dp(4), dp(4), dp(8))
+                })
+            } else {
+                s.configs.forEach { cfg ->
                 val selected = cfg.id == s.selectedId
                 val item = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = rounded(
                         if (selected) COL_CARD_SEL else COL_CARD,
-                        if (selected) COL_ACCENT else COL_BORDER
+                        if (selected) COL_ACCENT else COL_BORDER,
+                        16
                     )
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(8) }
@@ -468,6 +569,7 @@ class MainActivity : Activity() {
                     setPadding(0, dp(2), 0, 0)
                 })
                 configsBox.addView(item)
+                }
             }
         }
 
@@ -514,11 +616,11 @@ class MainActivity : Activity() {
         connectButton.alpha = if (s.busy) 0.6f else 1f
         if (isDown) {
             connectButton.text = "ПОДКЛЮЧИТЬ VPN"
-            connectButton.background = rounded(COL_ACCENT, null, 14)
+            connectButton.background = rounded(COL_ACCENT, null, 28)
             connectButton.setTextColor(Color.WHITE)
         } else {
             connectButton.text = "ОТКЛЮЧИТЬ VPN"
-            connectButton.background = rounded(COL_ACCENT_SOFT, COL_ACCENT, 14)
+            connectButton.background = rounded(COL_ACCENT_SOFT, COL_ACCENT, 28)
             connectButton.setTextColor(COL_ACCENT)
         }
 
@@ -540,20 +642,24 @@ class MainActivity : Activity() {
     private fun renderResult(res: OptimizationResult?) {
         resultBox.removeAllViews()
         if (res == null) {
-            resultBox.addView(TextView(this).apply {
-                text = "Нажмите «Автоподбор под профиль»: приложение проверит WARP-эндпоинты, выберет лучший маршрут и создаст оптимизированный конфиг."
-                style(12f, COL_MUTED)
-            })
+            resultBox.visibility = View.GONE
             return
         }
+        resultBox.visibility = View.VISIBLE
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD, COL_BORDER)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(COL_CARD, COL_BORDER, 20)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         card.addView(TextView(this).apply {
+            text = "РЕЗУЛЬТАТ ПОДБОРА"
+            style(10f, COL_MUTED, true)
+            letterSpacing = 0.16f
+        })
+        card.addView(TextView(this).apply {
             text = "База: ${res.baseName}"
-            style(13f, COL_TEXT, true)
+            style(13.5f, COL_TEXT, true)
+            setPadding(0, dp(4), 0, 0)
         })
         res.directPing?.let {
             card.addView(TextView(this).apply {
