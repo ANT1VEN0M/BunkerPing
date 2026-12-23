@@ -59,6 +59,12 @@ object Core {
     private val _lastResult = MutableStateFlow<OptimizationResult?>(null)
     val lastResult: StateFlow<OptimizationResult?> = _lastResult.asStateFlow()
 
+    private val _splitMode = MutableStateFlow(SplitMode.ALL)
+    val splitMode: StateFlow<SplitMode> = _splitMode.asStateFlow()
+
+    private val _splitPackages = MutableStateFlow<Set<String>>(emptySet())
+    val splitPackages: StateFlow<Set<String>> = _splitPackages.asStateFlow()
+
     /** Живой пинг до цели выбранного игрового профиля через активный VPN. */
     private val _livePing = MutableStateFlow<PingResult?>(null)
     val livePing: StateFlow<PingResult?> = _livePing.asStateFlow()
@@ -114,6 +120,9 @@ object Core {
         _selectedProfileId.value = store.loadSelectedProfileId()
             ?.takeIf { id -> _profiles.value.any { it.id == id } }
             ?: _profiles.value.first().id
+
+        _splitMode.value = store.loadSplitMode()
+        _splitPackages.value = store.loadSplitPackages()
 
         provider = AppProvider(appContext) { /* UI обновляется через StateFlow */ }
         networkMonitor = AndroidNetworkMonitor(appContext)
@@ -312,6 +321,32 @@ object Core {
         return last
     }
 
+    /** Переподстраивает конфиг под новую игру и переподключает активный VPN. */
+    suspend fun retuneAndReconnect(
+        profile: GameProfile,
+        onProgress: (String) -> Unit = {},
+    ): Result<Unit> {
+        if (_busy.value || autoHandlingNetwork) {
+            return Result.failure(IllegalStateException("Подождите, идёт другая операция"))
+        }
+        val cfg = selectedConfig() ?: return Result.failure(IllegalStateException("Нет выбранного конфига"))
+        autoHandlingNetwork = true
+        try {
+            postNotice("Переподстройка под ${profile.name}…")
+            doDisconnect()
+            val tuned = if (isWarpConfig(cfg)) {
+                runCatching { optimize(cfg, profile, onProgress) }.getOrNull()?.getOrNull()?.chosenStored
+            } else null
+            val target = tuned ?: selectedConfig() ?: cfg
+            val res = connect(target, onProgress)
+            if (res.isSuccess) postNotice("Переподключено под ${profile.name}")
+            else postNotice("Не удалось переподключиться: ${res.exceptionOrNull()?.message ?: "проверьте сеть"}")
+            return res
+        } finally {
+            autoHandlingNetwork = false
+        }
+    }
+
     /** Поднимает упавший туннель: переподбор под игру + подключение. */
     private suspend fun recoverTunnel() {
         val profile = selectedProfile()
@@ -346,6 +381,13 @@ object Core {
     fun selectConfig(id: String) {
         _selectedConfigId.value = id
         store.saveSelectedConfigId(id)
+    }
+
+    fun saveSplitTunnel(mode: SplitMode, packages: Set<String>) {
+        _splitMode.value = mode
+        _splitPackages.value = packages
+        store.saveSplitMode(mode)
+        store.saveSplitPackages(packages)
     }
 
     fun selectProfile(id: String) {
@@ -489,7 +531,13 @@ object Core {
     }
 
     private suspend fun startTunnel(config: StoredConfig, raw: String): Result<Unit> {
-        val parsed = ConfigTools.parse(raw)
+        val splitRaw = ConfigTools.applySplitTunnel(
+            raw = raw,
+            mode = _splitMode.value,
+            packages = _splitPackages.value,
+            selfPackage = appContext.packageName,
+        )
+        val parsed = ConfigTools.parse(splitRaw)
         // Освобождаем TUN, если до этого работал MASQUE: одновременно может быть только один VPN.
         if (MasqueRuntime.phase.value != MasquePhase.IDLE || masqueOwned) {
             masqueOwned = false

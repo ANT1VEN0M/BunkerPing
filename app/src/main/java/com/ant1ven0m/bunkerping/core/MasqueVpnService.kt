@@ -69,6 +69,7 @@ class MasqueVpnService : VpnService() {
                     builder.addRoute("::", 0)
                 }
             }
+            applySplitTunnel(builder)
             builder.establish()
         } catch (e: Exception) {
             null
@@ -127,6 +128,26 @@ class MasqueVpnService : VpnService() {
         } catch (e: Exception) {
             MasqueRuntime.failed(route, "ошибка запуска MASQUE: ${e.message ?: e.javaClass.simpleName}")
             teardown()
+        }
+    }
+
+    private fun applySplitTunnel(builder: Builder) {
+        val mode = runCatching { Core.store.loadSplitMode() }.getOrDefault(SplitMode.ALL)
+        val packages = runCatching { Core.store.loadSplitPackages() }.getOrDefault(emptySet())
+        if (mode == SplitMode.ALL || packages.isEmpty()) return
+        when (mode) {
+            SplitMode.EXCLUDE -> packages.forEach { pkg ->
+                if (pkg != packageName) runCatching { builder.addDisallowedApplication(pkg) }
+            }
+            SplitMode.INCLUDE -> {
+                var added = 0
+                (packages + packageName).forEach { pkg ->
+                    runCatching { builder.addAllowedApplication(pkg) }.onSuccess { added++ }
+                }
+                // Если ни одно приложение не найдено, не режем весь трафик.
+                if (added == 0) return
+            }
+            SplitMode.ALL -> Unit
         }
     }
 

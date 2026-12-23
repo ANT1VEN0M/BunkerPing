@@ -77,6 +77,38 @@ object ConfigTools {
         }
     }
 
+    /**
+     * Вставляет IncludedApplications / ExcludedApplications в [Interface].
+     * wgtunnel передаёт их в VpnService.Builder и реально режет трафик по приложениям.
+     */
+    fun applySplitTunnel(
+        raw: String,
+        mode: SplitMode,
+        packages: Set<String>,
+        selfPackage: String? = null,
+    ): String {
+        val clean = raw.trim().replace("\r\n", "\n").replace("\r", "\n") + "\n"
+        if (mode == SplitMode.ALL || packages.isEmpty()) return clean
+        val valid = packages.filter { it.matches(Regex("[A-Za-z0-9_.]+")) }.toMutableSet()
+        if (mode == SplitMode.INCLUDE && !selfPackage.isNullOrBlank() &&
+            selfPackage.matches(Regex("[A-Za-z0-9_.]+"))
+        ) {
+            valid.add(selfPackage)
+        }
+        if (mode == SplitMode.EXCLUDE && !selfPackage.isNullOrBlank()) valid.remove(selfPackage)
+        if (valid.isEmpty()) return clean
+        val key = if (mode == SplitMode.INCLUDE) "IncludedApplications" else "ExcludedApplications"
+        val line = "$key = ${valid.sorted().joinToString(", ")}"
+        val lines = clean.lines().toMutableList()
+        lines.removeAll { it.trim().matches(Regex("(?i)(IncludedApplications|ExcludedApplications)\\s*=.*")) }
+        val ifaceIdx = lines.indexOfFirst { it.trim().equals("[Interface]", ignoreCase = true) }
+        if (ifaceIdx < 0) return clean
+        val peerIdx = lines.indexOfFirst { it.trim().equals("[Peer]", ignoreCase = true) }
+            .let { if (it < 0) lines.size else it }
+        lines.add(peerIdx, line)
+        return lines.joinToString("\n").trimEnd() + "\n"
+    }
+
     fun isAmneziaRaw(raw: String): Boolean = runCatching {
         val iface = Config.parseQuickString(raw.trim()).`interface`
         iface.i1 != null || iface.i2 != null || iface.i3 != null ||

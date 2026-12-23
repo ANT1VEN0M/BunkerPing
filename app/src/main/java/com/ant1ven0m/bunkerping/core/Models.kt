@@ -10,6 +10,16 @@ data class StoredConfig(
     val kind: String = "WireGuard",
 )
 
+enum class SplitMode(val key: String, val title: String) {
+    ALL("all", "Весь трафик"),
+    EXCLUDE("exclude", "Исключить выбранные"),
+    INCLUDE("include", "Только выбранные");
+
+    companion object {
+        fun fromKey(key: String?): SplitMode = entries.firstOrNull { it.key == key } ?: ALL
+    }
+}
+
 data class GameProfile(
     val id: String,
     val name: String,

@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -18,7 +19,9 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -27,9 +30,12 @@ import android.view.WindowInsets
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -40,6 +46,7 @@ import com.ant1ven0m.bunkerping.core.GameProfile
 import com.ant1ven0m.bunkerping.core.NetworkTester
 import com.ant1ven0m.bunkerping.core.OptimizationResult
 import com.ant1ven0m.bunkerping.core.PingResult
+import com.ant1ven0m.bunkerping.core.SplitMode
 import com.ant1ven0m.bunkerping.core.StoredConfig
 import com.ant1ven0m.bunkerping.core.WarpDiagnostics
 import com.wgtunnel.backend.Tunnel
@@ -51,6 +58,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.Collator
 
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -61,6 +69,7 @@ class MainActivity : Activity() {
     private lateinit var configsBox: LinearLayout
     private lateinit var profilesSpinner: Spinner
     private lateinit var targetsText: TextView
+    private lateinit var routingSummary: TextView
     private lateinit var connectButton: Button
     private lateinit var connectHint: TextView
     private lateinit var busyText: TextView
@@ -354,6 +363,24 @@ class MainActivity : Activity() {
         })
         content.addView(profileCard)
 
+        // Маршрутизация и раздельный туннель
+        content.addView(sectionTitle("Маршрутизация"))
+        val routeCard = card().apply {
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setOnClickListener { showRoutingDialog() }
+        }
+        routingSummary = TextView(this).apply {
+            text = "Весь трафик · Telegram, YouTube, игры"
+            style(14.5f, COL_TEXT, true)
+        }
+        routeCard.addView(routingSummary)
+        routeCard.addView(TextView(this).apply {
+            text = "Нажмите, чтобы настроить раздельный туннель по приложениям"
+            style(11f, COL_MUTED)
+            setPadding(0, dp(3), 0, 0)
+        })
+        content.addView(routeCard)
+
         // Конфиги
         content.addView(sectionTitle("Конфиги"))
         configsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -439,6 +466,7 @@ class MainActivity : Activity() {
             "MASQUE TCP 443",
             "Замерить пинг",
             "Изменить цели профиля",
+            "Маршрутизация и раздельный туннель",
             "Удалить выбранный конфиг",
         )
         AlertDialog.Builder(this)
@@ -449,7 +477,8 @@ class MainActivity : Activity() {
                     1 -> connectMasqueOnly()
                     2 -> measurePing()
                     3 -> editProfileTargets()
-                    4 -> deleteSelected()
+                    4 -> showRoutingDialog()
+                    5 -> deleteSelected()
                 }
             }
             .setNegativeButton("Закрыть", null)
@@ -472,7 +501,7 @@ class MainActivity : Activity() {
             combine(
                 Core.configs, Core.selectedConfigId, Core.vpnState, Core.busy,
                 Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName,
-                Core.livePing
+                Core.livePing, Core.splitMode, Core.splitPackages
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 StateSnapshot(
@@ -485,6 +514,8 @@ class MainActivity : Activity() {
                     lastResult = values[6] as OptimizationResult?,
                     activeName = values[7] as String?,
                     livePing = values[8] as PingResult?,
+                    splitMode = values[9] as SplitMode,
+                    splitPackages = values[10] as Set<String>,
                 )
             }.collect { render(it) }
         }
@@ -506,6 +537,8 @@ class MainActivity : Activity() {
         val lastResult: OptimizationResult?,
         val activeName: String?,
         val livePing: PingResult?,
+        val splitMode: SplitMode,
+        val splitPackages: Set<String>,
     )
 
     private fun networkLabel(): String {
@@ -550,6 +583,11 @@ class MainActivity : Activity() {
             append("Сеть: ").append(networkLabel())
             if (s.vpnState !is Tunnel.State.Down && activeName != null) {
                 append(" · туннель: ").append(activeName)
+            }
+            if (s.vpnState is Tunnel.State.Up.Healthy && activeName != null &&
+                !activeName.startsWith("WARP MASQUE")
+            ) {
+                append(" · резерв MASQUE 443")
             }
             val live = s.livePing
             if (s.vpnState is Tunnel.State.Up.Healthy && live?.ok == true) {
@@ -618,6 +656,13 @@ class MainActivity : Activity() {
                 configsBox.addView(item)
                 }
             }
+        }
+
+        // Маршрутизация
+        routingSummary.text = when (s.splitMode) {
+            SplitMode.ALL -> "Весь трафик · Telegram, YouTube, игры"
+            SplitMode.EXCLUDE -> "Исключено из VPN: ${s.splitPackages.size} прил."
+            SplitMode.INCLUDE -> "Только через VPN: ${s.splitPackages.size} прил."
         }
 
         // Профили
@@ -990,9 +1035,21 @@ class MainActivity : Activity() {
 
     /** При смене игры автоматически подстраивает WARP-конфиг под её низкий пинг. */
     private fun autoTuneForProfile(profile: GameProfile) {
-        if (Core.busy.value || Core.isVpnUp()) return
+        if (Core.busy.value) return
         val cfg = Core.selectedConfig() ?: return
         if (!Core.isWarpConfig(cfg)) return
+        if (Core.isVpnUp()) {
+            uiScope.launch {
+                setProgress("Переподстройка под ${profile.name}…")
+                val res = Core.retuneAndReconnect(profile) { msg ->
+                    runOnUiThread { setProgress(msg) }
+                }
+                setProgress("")
+                res.onSuccess { toast("Переподключено под ${profile.name}") }
+                res.onFailure { toast(it.message ?: "Не удалось переподключиться") }
+            }
+            return
+        }
         uiScope.launch {
             setProgress("Автоподстройка под ${profile.name}…")
             val res = Core.optimize(cfg, profile) { msg ->
@@ -1138,6 +1195,226 @@ class MainActivity : Activity() {
             tv.setPadding(dp(14), dp(12), dp(14), dp(12))
             return tv
         }
+    }
+
+    private data class InstalledApp(val packageName: String, val label: String)
+
+    private fun loadInstalledApps(): List<InstalledApp> {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching {
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        }.getOrDefault(emptyList())
+        val map = LinkedHashMap<String, String>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == packageName || pkg !in map) {
+                if (pkg == packageName) continue
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
+                map[pkg] = label.ifBlank { pkg }
+            }
+        }
+        val collator = Collator.getInstance()
+        return map.map { InstalledApp(it.key, it.value) }
+            .sortedWith { a, b -> collator.compare(a.label, b.label) }
+    }
+
+    private fun showRoutingDialog() {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(COL_CARD, COL_BORDER, 24)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+        root.addView(TextView(this).apply {
+            text = "BUNKERPING · ТРАФИК"
+            style(10f, COL_ACCENT, true)
+            letterSpacing = 0.18f
+        })
+        root.addView(TextView(this).apply {
+            text = "Маршрутизация"
+            style(19f, COL_TEXT, true)
+            setPadding(0, dp(4), 0, dp(6))
+        })
+        root.addView(TextView(this).apply {
+            text = "Весь трафик идёт через VPN: Telegram, YouTube, браузер и игры. Раздельный туннель исключает выбранные приложения из VPN или пускает через VPN только нужные."
+            style(11.5f, COL_MUTED)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val scrollHeight = minOf(dp(440), (resources.displayMetrics.heightPixels * 0.52f).toInt())
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight)
+        }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+
+        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rbAll = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Весь трафик (универсальный)"
+            textSize = 14f
+            setTextColor(COL_TEXT)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        val rbExclude = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Исключить выбранные приложения"
+            textSize = 14f
+            setTextColor(COL_TEXT)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        val rbInclude = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Только выбранные приложения"
+            textSize = 14f
+            setTextColor(COL_TEXT)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        group.addView(rbAll)
+        group.addView(rbExclude)
+        group.addView(rbInclude)
+        val initialMode = Core.splitMode.value
+        when (initialMode) {
+            SplitMode.ALL -> rbAll.isChecked = true
+            SplitMode.EXCLUDE -> rbExclude.isChecked = true
+            SplitMode.INCLUDE -> rbInclude.isChecked = true
+        }
+        body.addView(group)
+
+        val selected = Core.splitPackages.value.toMutableSet()
+        val search = EditText(this).apply {
+            hint = "Поиск приложения…"
+            textSize = 13.5f
+            setTextColor(COL_TEXT)
+            setHintTextColor(COL_MUTED)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            background = rounded(COL_BG, COL_BORDER, 12)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            visibility = if (initialMode == SplitMode.ALL) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8); topMargin = dp(4) }
+        }
+        body.addView(search)
+
+        val allHint = TextView(this).apply {
+            text = "При режиме «Весь трафик» через VPN идут все приложения — выбирать ничего не нужно."
+            style(11.5f, COL_MUTED)
+            setPadding(0, dp(8), 0, dp(4))
+            visibility = if (initialMode == SplitMode.ALL) View.VISIBLE else View.GONE
+        }
+        body.addView(allHint)
+
+        val appsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (initialMode == SplitMode.ALL) View.GONE else View.VISIBLE
+        }
+        body.addView(appsBox)
+        val loading = TextView(this).apply {
+            text = "Загрузка приложений…"
+            style(12f, COL_MUTED)
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        appsBox.addView(loading)
+
+        val rowUpdater = mutableListOf<Pair<View, String>>()
+        fun applyFilter(query: String) {
+            val q = query.trim().lowercase()
+            rowUpdater.forEach { (row, text) ->
+                row.visibility = if (q.isEmpty() || text.lowercase().contains(q)) View.VISIBLE else View.GONE
+            }
+        }
+        fun updateModeUi(mode: SplitMode) {
+            val all = mode == SplitMode.ALL
+            search.visibility = if (all) View.GONE else View.VISIBLE
+            appsBox.visibility = if (all) View.GONE else View.VISIBLE
+            allHint.visibility = if (all) View.VISIBLE else View.GONE
+            if (all) {
+                search.text.clear()
+                applyFilter("")
+            }
+        }
+        group.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                rbExclude.id -> SplitMode.EXCLUDE
+                rbInclude.id -> SplitMode.INCLUDE
+                else -> SplitMode.ALL
+            }
+            updateModeUi(mode)
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) = applyFilter(s?.toString() ?: "")
+        })
+
+        uiScope.launch {
+            val apps = withContext(Dispatchers.IO) { loadInstalledApps() }
+            appsBox.removeAllViews()
+            if (apps.isEmpty()) {
+                appsBox.addView(TextView(this@MainActivity).apply {
+                    text = "Установленные приложения не найдены"
+                    style(12f, COL_MUTED)
+                    setPadding(0, dp(8), 0, dp(8))
+                })
+            } else {
+                apps.forEach { app ->
+                    val cb = CheckBox(this@MainActivity).apply {
+                        text = app.label
+                        textSize = 13.5f
+                        setTextColor(COL_TEXT)
+                        isChecked = app.packageName in selected
+                        setPadding(dp(2), dp(6), dp(2), dp(6))
+                        setOnCheckedChangeListener { _, checked ->
+                            if (checked) selected.add(app.packageName) else selected.remove(app.packageName)
+                        }
+                    }
+                    appsBox.addView(cb)
+                    rowUpdater.add(cb to "${app.label} ${app.packageName}")
+                }
+                applyFilter(search.text?.toString() ?: "")
+            }
+        }
+
+        root.addView(scroll)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        row.addView(rowify(secondaryButton("Отмена")).apply {
+            setOnClickListener { dialog.dismiss() }
+        })
+        row.addView(rowify(accentGhostButton("Сохранить")).apply {
+            setOnClickListener {
+                val mode = when (group.checkedRadioButtonId) {
+                    rbExclude.id -> SplitMode.EXCLUDE
+                    rbInclude.id -> SplitMode.INCLUDE
+                    else -> SplitMode.ALL
+                }
+                if (mode != SplitMode.ALL && selected.isEmpty()) {
+                    toast("Выберите хотя бы одно приложение")
+                    return@setOnClickListener
+                }
+                Core.saveSplitTunnel(mode, selected.toSet())
+                val suffix = if (Core.isVpnUp()) " · применится после переподключения" else ""
+                toast("Маршрутизация сохранена$suffix")
+                dialog.dismiss()
+            }
+        })
+        root.addView(row)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.78f)
+            val width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.show()
     }
 
     private fun showReportDialog(title: String, message: String, copyable: Boolean) {

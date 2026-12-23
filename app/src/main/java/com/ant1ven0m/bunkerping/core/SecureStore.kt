@@ -154,6 +154,31 @@ class SecureStore(context: Context) {
         }
     }
 
+    fun loadSplitMode(): SplitMode {
+        val raw = prefs.getString(KEY_SPLIT_MODE, null)?.let { decrypt(it) }
+        return SplitMode.fromKey(raw)
+    }
+
+    fun saveSplitMode(mode: SplitMode) {
+        prefs.edit().putString(KEY_SPLIT_MODE, encrypt(mode.key)).apply()
+    }
+
+    fun loadSplitPackages(): Set<String> {
+        val text = prefs.getString(KEY_SPLIT_PACKAGES, null)?.let { decrypt(it) } ?: return emptySet()
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }.toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun saveSplitPackages(packages: Set<String>) {
+        val arr = JSONArray()
+        packages.sorted().forEach { arr.put(it) }
+        prefs.edit().putString(KEY_SPLIT_PACKAGES, encrypt(arr.toString())).apply()
+    }
+
     fun loadSelectedConfigId(): String? = prefs.getString(KEY_SELECTED, null)
     fun saveSelectedConfigId(id: String?) {
         prefs.edit().apply {
@@ -176,5 +201,7 @@ class SecureStore(context: Context) {
         private const val KEY_PROFILE = "selected_profile_v1"
         private const val KEY_MASQUE = "masque_account_v1"
         private const val KEY_MASQUE_PLAN = "masque_plan_v1"
+        private const val KEY_SPLIT_MODE = "split_mode_v1"
+        private const val KEY_SPLIT_PACKAGES = "split_packages_v1"
     }
 }
