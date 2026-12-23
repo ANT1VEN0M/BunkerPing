@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BunkerPing Desktop</title>
+<style>
+  :root {
+    --bg: #070707;
+    --panel: #101010;
+    --panel-2: #161616;
+    --line: #262626;
+    --text: #f2f2f2;
+    --muted: #8a8a8a;
+    --red: #e11d2e;
+    --red-dark: #a8121f;
+    --green: #34c759;
+    --amber: #f5a524;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 420px at 50% -180px, rgba(225, 29, 46, 0.22), transparent 70%),
+      var(--bg);
+  }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 28px 18px 64px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+  .logo {
+    width: 46px; height: 46px; border-radius: 12px;
+    background: linear-gradient(145deg, var(--red), var(--red-dark));
+    display: grid; place-items: center;
+    box-shadow: 0 0 0 1px rgba(225, 29, 46, 0.45), 0 10px 28px rgba(225, 29, 46, 0.25);
+    flex: none;
+  }
+  .logo svg { width: 28px; height: 28px; }
+  .brand h1 { font-size: 21px; margin: 0; letter-spacing: 0.3px; }
+  .brand .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); margin: 0 0 14px; font-weight: 600; }
+  .connect {
+    display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+    padding: 22px;
+  }
+  .power {
+    width: 118px; height: 118px; border-radius: 50%;
+    border: 2px solid var(--red);
+    background: radial-gradient(circle at 35% 30%, #2a0a0d, #120607);
+    color: var(--text);
+    cursor: pointer;
+    display: grid; place-items: center;
+    transition: transform 0.12s ease, box-shadow 0.2s ease, background 0.2s ease;
+    box-shadow: 0 0 0 8px rgba(225, 29, 46, 0.08);
+    flex: none;
+  }
+  .power:hover { transform: scale(1.03); box-shadow: 0 0 0 12px rgba(225, 29, 46, 0.12), 0 0 38px rgba(225, 29, 46, 0.28); }
+  .power:active { transform: scale(0.98); }
+  .power:disabled { opacity: 0.45; cursor: not-allowed; }
+  .power svg { width: 44px; height: 44px; }
+  .power.on { background: radial-gradient(circle at 35% 30%, #e11d2e, #8f0d18); border-color: #ff5c6c; box-shadow: 0 0 0 10px rgba(225, 29, 46, 0.16), 0 0 48px rgba(225, 29, 46, 0.45); }
+  .connect-info { flex: 1; min-width: 220px; }
+  .state-line { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 650; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.on { background: var(--green); box-shadow: 0 0 14px rgba(52, 199, 89, 0.7); }
+  .muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
+  .connect-info .muted { margin-top: 8px; }
+  .hint { margin-top: 10px; color: var(--amber); font-size: 12.5px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.btn, .btn {
+    appearance: none; border: 1px solid var(--line); background: #191919; color: var(--text);
+    border-radius: 10px; padding: 9px 14px; font-size: 13.5px; cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+    font-family: inherit;
+  }
+  .btn:hover { background: #222; border-color: #3a3a3a; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #f02437; }
+  .btn.danger:hover { border-color: var(--red); color: #ff8794; }
+  .btn.small { padding: 6px 10px; font-size: 12.5px; border-radius: 8px; }
+  .configs { display: flex; flex-direction: column; gap: 8px; }
+  .config {
+    display: flex; gap: 12px; align-items: center;
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+    background: #0d0d0d; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .config:hover { border-color: #3a3a3a; }
+  .config.selected { border-color: var(--red); background: #190a0c; }
+  .config .radio { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #555; flex: none; }
+  .config.selected .radio { border-color: var(--red); box-shadow: inset 0 0 0 3px var(--bg), inset 0 0 0 9px var(--red); }
+  .config .meta { flex: 1; min-width: 0; }
+  .config .name { font-size: 14.5px; font-weight: 600; word-break: break-word; }
+  .config .endpoint { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-all; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid #333; color: #bbb; margin-left: 6px; vertical-align: middle; }
+  .badge.red { border-color: rgba(225,29,46,0.55); color: #ff8d99; background: rgba(225,29,46,0.1); }
+  .empty { color: var(--muted); font-size: 13.5px; padding: 8px 2px; }
+  textarea, input[type="text"] {
+    width: 100%; background: #0b0b0b; border: 1px solid var(--line); color: var(--text);
+    border-radius: 10px; padding: 10px 12px; font-size: 13px; font-family: inherit;
+    outline: none;
+  }
+  textarea { min-height: 112px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  textarea:focus, input[type="text"]:focus { border-color: var(--red); }
+  label.field { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+  .services { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+  .service { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #0d0d0d; }
+  .service .svc-name { font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+  .service .svc-status { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .ok-text { color: var(--green); }
+  .bad-text { color: #ff7b88; }
+  .result {
+    margin-top: 12px; padding: 12px; border-radius: 10px; background: #0b0b0b;
+    border: 1px solid var(--line); font-size: 13px; white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-height: 320px; overflow: auto;
+  }
+  .hidden { display: none !important; }
+  select {
+    background: #191919; color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 12px; font-size: 13.5px; font-family: inherit; outline: none;
+  }
+  select:focus { border-color: var(--red); }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    background: #1a1a1a; border: 1px solid var(--line); color: var(--text);
+    padding: 11px 16px; border-radius: 10px; font-size: 13px; max-width: 90vw;
+    box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 50;
+  }
+  .toast.error { border-color: var(--red); color: #ff9aa4; }
+  footer { color: #5c5c5c; font-size: 11.5px; text-align: center; margin-top: 26px; line-height: 1.6; }
+  .ping-big { font-size: 26px; font-weight: 700; margin-top: 10px; }
+  .spinner { display: inline-block; width: 13px; height: 13px; border: 2px solid rgba(255,255,255,0.25); border-top-color: #fff; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2.5 4.5 5.5v6c0 4.6 3.1 8.4 7.5 10 4.4-1.6 7.5-5.4 7.5-10v-6L12 2.5Z"/>
+        <path d="M8.8 12.2h2.1l1.2-3 1.6 5.4 1.2-2.4h1.5"/>
+      </svg>
+    </div>
+    <div class="brand">
+      <h1>BunkerPing</h1>
+      <div class="sub">Desktop <span id="version">0.4.0</span> · <span id="platform">—</span> · локально и без телеметрии</div>
+    </div>
+  </header>
+
+  <section class="card connect">
+    <button id="powerBtn" class="power" title="Подключить / отключить">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3v9"/>
+        <path d="M6.4 6.4a8 8 0 1 0 11.2 0"/>
+      </svg>
+    </button>
+    <div class="connect-info">
+      <div class="state-line"><span id="stateDot" class="dot"></span><span id="stateText">Отключено</span></div>
+      <div id="stateSub" class="muted">Выберите конфиг или зарегистрируйте бесплатный WARP ниже.</div>
+      <div id="tunnelHint" class="hint hidden"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Конфиги WireGuard / AmneziaWG</h2>
+    <div id="configs" class="configs"></div>
+    <div class="row" style="margin-top:14px">
+      <button id="warpBtn" class="btn primary">WARP бесплатно</button>
+      <button id="fileBtn" class="btn">Загрузить .conf</button>
+      <input id="fileInput" type="file" accept=".conf,.txt" class="hidden">
+      <button id="optimizeBtn" class="btn">Автоподбор маршрута</button>
+    </div>
+    <label class="field" for="importName">Название (необязательно)</label>
+    <input id="importName" type="text" placeholder="Например, WARP Германия" maxlength="80">
+    <label class="field" for="importRaw">Или вставьте содержимое .conf</label>
+    <textarea id="importRaw" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..."></textarea>
+    <div class="row" style="margin-top:10px">
+      <button id="importBtn" class="btn primary">Импортировать</button>
+      <span class="muted">Хранится только локально в зашифрованном виде (AES-256-GCM).</span>
+    </div>
+    <div id="optimizeResult" class="result hidden"></div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>Сервисы</h2>
+      <div class="row" style="margin-bottom:12px">
+        <button id="servicesBtn" class="btn primary">Проверить сервисы</button>
+      </div>
+      <div id="services" class="services"></div>
+    </section>
+
+    <section class="card">
+      <h2>Игровой профиль</h2>
+      <div class="row">
+        <select id="profileSelect" style="flex:1"></select>
+        <button id="pingBtn" class="btn primary">Пинг</button>
+      </div>
+      <div id="pingResult" class="result hidden"></div>
+      <div id="profileEditor" class="hidden" style="margin-top:14px">
+        <label class="field" for="profileName">Название профиля</label>
+        <input id="profileName" type="text" maxlength="60">
+        <label class="field" for="profileTargets">Цели через запятую (host:port или host)</label>
+        <input id="profileTargets" type="text" placeholder="1.1.1.1:443, example.com:443">
+        <div class="row" style="margin-top:10px">
+          <button id="profileSaveBtn" class="btn primary">Сохранить</button>
+          <button id="profileNewBtn" class="btn">Новый профиль</button>
+          <button id="profileDeleteBtn" class="btn danger">Удалить</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="profileEditBtn" class="btn small">Редактировать профиль</button>
+      </div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Диагностика</h2>
+    <div class="row">
+      <button id="diagBtn" class="btn primary">Запустить диагностику</button>
+      <span class="muted">DNS, HTTPS API WARP, TCP/TLS MASQUE и UDP-рукопожатие.</span>
+    </div>
+    <div id="diagResult" class="result hidden"></div>
+  </section>
+
+  <footer>
+    BunkerPing Desktop · конфиги и настройки не покидают ваш компьютер<br>
+    Интерфейс доступен только на 127.0.0.1 · системный WireGuard / wg-quick / awg-quick
+  </footer>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var state = null;
+  var busy = false;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+
+  var toastTimer = null;
+  function toast(msg, isError) {
+    var old = document.querySelector('.toast');
+    if (old) old.remove();
+    if (toastTimer) clearTimeout(toastTimer);
+    var t = el('div', 'toast' + (isError ? ' error' : ''), msg);
+    document.body.appendChild(t);
+    toastTimer = setTimeout(function () { t.remove(); }, isError ? 5200 : 3200);
+  }
+
+  function setBusy(btn, label) {
+    if (!btn) return function () {};
+    var orig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>' + (label || 'Подождите…');
+    return function () { btn.disabled = false; btn.innerHTML = orig; };
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var msg = (data && data.error) ? data.error : ('Ошибка ' + res.status);
+          throw new Error(msg);
+        }
+        return data;
+      });
+    });
+  }
+
+  function applyState(s) {
+    if (!s) return;
+    state = s;
+    $('version').textContent = s.version || '0.4.0';
+    $('platform').textContent = s.platform || '—';
+    renderTunnel();
+    renderConfigs();
+    renderProfiles();
+  }
+
+  function renderTunnel() {
+    var t = (state && state.tunnel) || {};
+    var btn = $('powerBtn');
+    var dot = $('stateDot');
+    var text = $('stateText');
+    var sub = $('stateSub');
+    var hint = $('tunnelHint');
+    var connected = !!t.connected;
+    btn.classList.toggle('on', connected);
+    dot.classList.toggle('on', connected);
+    text.textContent = connected ? 'Подключено' : 'Отключено';
+    if (connected) {
+      sub.textContent = 'Интерфейс ' + (t.interface || 'bp0') + ' · ' + (t.tool || 'WireGuard');
+      btn.title = 'Отключить';
+    } else {
+      var sel = findSelectedConfig();
+      sub.textContent = sel ? ('Выбран: ' + sel.name + (sel.endpoint ? ' · ' + sel.endpoint : '')) : 'Выберите конфиг или зарегистрируйте бесплатный WARP ниже.';
+      btn.title = 'Подключить';
+    }
+    if (t.hint) {
+      hint.textContent = t.hint;
+      hint.classList.remove('hidden');
+    } else {
+      hint.classList.add('hidden');
+    }
+    btn.disabled = busy || (!connected && (!t.canConnect || !findSelectedConfig()));
+  }
+
+  function findSelectedConfig() {
+    if (!state || !state.configs) return null;
+    for (var i = 0; i < state.configs.length; i++) {
+      if (state.configs[i].id === state.selectedId) return state.configs[i];
+    }
+    return null;
+  }
+
+  function renderConfigs() {
+    var box = $('configs');
+    box.innerHTML = '';
+    var cfgs = (state && state.configs) || [];
+    if (!cfgs.length) {
+      box.appendChild(el('div', 'empty', 'Конфигов пока нет. Нажмите «WARP бесплатно» или импортируйте .conf.'));
+      return;
+    }
+    cfgs.forEach(function (c) {
+      var row = el('div', 'config' + (c.id === state.selectedId ? ' selected' : ''));
+      row.appendChild(el('div', 'radio'));
+      var meta = el('div', 'meta');
+      var name = el('div', 'name', c.name || 'Конфиг');
+      if (c.kind) name.appendChild(el('span', 'badge' + (c.amnezia ? ' red' : ''), c.kind));
+      if (c.source === 'warp') name.appendChild(el('span', 'badge', 'WARP'));
+      meta.appendChild(name);
+      if (c.endpoint) meta.appendChild(el('div', 'endpoint', c.endpoint));
+      row.appendChild(meta);
+
+      var actions = el('div', 'row');
+      var exp = el('button', 'btn small', 'Экспорт .conf');
+      exp.title = 'Скачать исходный конфиг';
+      exp.onclick = function (e) {
+        e.stopPropagation();
+        downloadConfig(c.id, 'raw', c.name);
+      };
+      actions.appendChild(exp);
+      if (c.amnezia) {
+        var expWg = el('button', 'btn small', 'Экспорт WG');
+        expWg.title = 'Скачать конфиг без AmneziaWG-полей';
+        expWg.onclick = function (e) {
+          e.stopPropagation();
+          downloadConfig(c.id, 'wg', c.name);
+        };
+        actions.appendChild(expWg);
+      }
+      var del = el('button', 'btn small danger', 'Удалить');
+      del.onclick = function (e) {
+        e.stopPropagation();
+        deleteConfig(c);
+      };
+      actions.appendChild(del);
+      row.appendChild(actions);
+
+      row.onclick = function () {
+        if (busy || c.id === state.selectedId) return;
+        api('/api/configs/select', {method: 'POST', body: JSON.stringify({id: c.id})})
+          .then(function (r) { applyState(r.state); })
+          .catch(function (err) { toast(err.message, true); });
+      };
+      box.appendChild(row);
+    });
+  }
+
+  function downloadConfig(id, format, name) {
+    var url = '/api/configs/export?id=' + encodeURIComponent(id) + '&format=' + encodeURIComponent(format);
+    fetch(url).then(function (res) {
+      if (!res.ok) throw new Error('Не удалось экспортировать конфиг');
+      return res.blob();
+    }).then(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = (name || 'bunkerping') + (format === 'wg' ? '-wg' : '') + '.conf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+    }).catch(function (err) { toast(err.message, true); });
+  }
+
+  function deleteConfig(c) {
+    if (busy) return;
+    if (!window.confirm('Удалить конфиг «' + (c.name || 'Конфиг') + '»?')) return;
+    api('/api/configs/delete', {method: 'POST', body: JSON.stringify({id: c.id})})
+      .then(function (r) { applyState(r.state); toast('Конфиг удалён'); })
+      .catch(function (err) { toast(err.message, true); });
+  }
+
+  function renderProfiles() {
+    var sel = $('profileSelect');
+    var profiles = (state && state.profiles) || [];
+    var prev = sel.value || (state && state.selectedProfileId) || '';
+    sel.innerHTML = '';
+    profiles.forEach(function (p) {
+      var o = el('option', '', p.name);
+      o.value = p.id;
+      sel.appendChild(o);
+    });
+    if (state && state.selectedProfileId) sel.value = state.selectedProfileId;
+    if (prev && profiles.some(function (p) { return p.id === prev; })) sel.value = prev;
+    syncProfileEditor();
+  }
+
+  function currentProfile() {
+    var id = $('profileSelect').value;
+    var profiles = (state && state.profiles) || [];
+    for (var i = 0; i < profiles.length; i++) {
+      if (profiles[i].id === id) return profiles[i];
+    }
+    return null;
+  }
+
+  function syncProfileEditor() {
+    var p = currentProfile();
+    if (!p) return;
+    $('profileName').value = p.name || '';
+    $('profileTargets').value = (p.targets || []).join(', ');
+  }
+
+  function selectProfile(id) {
+    return api('/api/profiles/select', {method: 'POST', body: JSON.stringify({id: id})})
+      .then(function (r) { applyState(r.state); $('profileSelect').value = id; syncProfileEditor(); });
+  }
+
+  function pingProfile() {
+    if (busy) return;
+    var id = $('profileSelect').value;
+    if (!id) return;
+    var done = setBusy($('pingBtn'), 'Пинг…');
+    busy = true; renderTunnel();
+    $('pingResult').classList.remove('hidden');
+    $('pingResult').textContent = 'Проверяем цели профиля…';
+    selectProfile(id).then(function () {
+      return api('/api/ping', {method: 'POST', body: JSON.stringify({profileId: id})});
+    }).then(function (res) {
+      renderPing(res);
+    }).catch(function (err) {
+      $('pingResult').textContent = 'Ошибка: ' + err.message;
+    }).then(function () {
+      busy = false; done(); renderTunnel();
+    });
+  }
+
+  function renderPing(res) {
+    var box = $('pingResult');
+    box.classList.remove('hidden');
+    if (!res) { box.textContent = 'Нет данных'; return; }
+    if (res.avgMs === null || res.avgMs === undefined) {
+      box.textContent = (res.target || 'Цель') + '\nНедоступно: ' + (res.error || 'нет ответа') + (res.method ? ' (' + res.method + ')' : '');
+      return;
+    }
+    var lines = [
+      (res.target || 'Цель') + ' · ' + res.method,
+      'Средний: ' + Number(res.avgMs).toFixed(1) + ' мс · мин ' + Number(res.minMs).toFixed(1) + ' · макс ' + Number(res.maxMs).toFixed(1),
+      'Джиттер: ' + Number(res.jitterMs || 0).toFixed(1) + ' мс · потери: ' + (res.lossPct || 0) + '%'
+    ];
+    box.textContent = lines.join('\n');
+  }
+
+  function checkServices() {
+    if (busy) return;
+    var done = setBusy($('servicesBtn'), 'Проверка…');
+    busy = true; renderTunnel();
+    var box = $('services');
+    box.innerHTML = '<div class="empty">Проверяем Telegram, Instagram, YouTube, Gemini…</div>';
+    api('/api/services').then(function (data) {
+      var list = (data && data.services) || [];
+      if (!list.length) { box.innerHTML = '<div class="empty">Нет данных</div>'; return; }
+      box.innerHTML = '';
+      list.forEach(function (s) {
+        var card = el('div', 'service');
+        var top = el('div', 'svc-name');
+        top.appendChild(el('span', '', s.name));
+        var ok = s.ok === true;
+        top.appendChild(el('span', ok ? 'ok-text' : 'bad-text', ok ? 'OK' : 'Нет'));
+        card.appendChild(top);
+        var st = el('div', 'svc-status');
+        if (ok) st.textContent = (s.pingMs !== null && s.pingMs !== undefined) ? (Number(s.pingMs).toFixed(0) + ' мс') : 'доступен';
+        else st.textContent = s.error || 'недоступен';
+        card.appendChild(st);
+        box.appendChild(card);
+      });
+    }).catch(function (err) {
+      box.innerHTML = '';
+      box.appendChild(el('div', 'empty', 'Ошибка: ' + err.message));
+    }).then(function () {
+      busy = false; done(); renderTunnel();
+    });
+  }
+
+  function importRaw(raw, name, btn, label) {
+    if (!raw || !raw.trim()) { toast('Вставьте содержимое .conf', true); return; }
+    var done = setBusy(btn, label || 'Сохранение…');
+    busy = true; renderTunnel();
+    api('/api/configs/import', {method: 'POST', body: JSON.stringify({raw: raw, name: name || ''})})
+      .then(function (r) {
+        applyState(r.state);
+        $('importRaw').value = '';
+        $('importName').value = '';
+        toast('Конфиг импортирован');
+      })
+      .catch(function (err) { toast(err.message, true); })
+      .then(function () { busy = false; done(); renderTunnel(); });
+  }
+
+  function bind() {
+    $('importBtn').onclick = function () {
+      importRaw($('importRaw').value, $('importName').value, $('importBtn'), 'Импорт…');
+    };
+
+    $('fileBtn').onclick = function () { $('fileInput').click(); };
+    $('fileInput').onchange = function () {
+      var file = this.files && this.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        var name = $('importName').value || file.name.replace(/\.conf$/i, '');
+        $('importName').value = name;
+        $('importRaw').value = String(reader.result || '');
+        toast('Файл загружен в поле, проверьте и нажмите «Импортировать»');
+      };
+      reader.onerror = function () { toast('Не удалось прочитать файл', true); };
+      reader.readAsText(file);
+      this.value = '';
+    };
+
+    $('warpBtn').onclick = function () {
+      if (busy) return;
+      var done = setBusy($('warpBtn'), 'Регистрация…');
+      busy = true; renderTunnel();
+      api('/api/configs/register-warp', {method: 'POST', body: JSON.stringify({})})
+        .then(function (r) { applyState(r.state); toast('WARP-конфиг создан'); })
+        .catch(function (err) { toast(err.message, true); })
+        .then(function () { busy = false; done(); renderTunnel(); });
+    };
+
+    $('optimizeBtn').onclick = function () {
+      if (busy) return;
+      if (!findSelectedConfig()) { toast('Сначала выберите или создайте конфиг', true); return; }
+      var done = setBusy($('optimizeBtn'), 'Подбор…');
+      busy = true; renderTunnel();
+      var out = $('optimizeResult');
+      out.classList.remove('hidden');
+      out.textContent = 'Проверяем рукопожатие и ищем лучший маршрут…';
+      api('/api/configs/optimize', {method: 'POST', body: JSON.stringify({})})
+        .then(function (res) {
+          if (res.state) applyState(res.state);
+          var lines = [res.message || 'Готово'];
+          if (res.directPing && res.directPing.avgMs !== null && res.directPing.avgMs !== undefined) {
+            lines.push('Прямой пинг: ' + res.directPing.target + ' — ' + Number(res.directPing.avgMs).toFixed(1) + ' мс');
+          }
+          if (res.candidates && res.candidates.length) {
+            lines.push('');
+            res.candidates.slice(0, 20).forEach(function (c) {
+              var mark = c.selected ? '★ ' : (c.ok ? '· ' : '✕ ');
+              lines.push(mark + c.endpoint + (c.ok ? (' — ' + Number(c.rttMs).toFixed(0) + ' мс') : (' — ' + (c.error || 'нет ответа'))));
+            });
+          }
+          out.textContent = lines.join('\n');
+        })
+        .catch(function (err) { out.textContent = 'Ошибка: ' + err.message; })
+        .then(function () { busy = false; done(); renderTunnel(); });
+    };
+
+    $('servicesBtn').onclick = checkServices;
+
+    $('profileSelect').onchange = function () {
+      if (busy) return;
+      selectProfile(this.value).catch(function (err) { toast(err.message, true); });
+    };
+    $('pingBtn').onclick = pingProfile;
+    $('profileEditBtn').onclick = function () {
+      $('profileEditor').classList.toggle('hidden');
+      syncProfileEditor();
+    };
+    $('profileNewBtn').onclick = function () {
+      $('profileEditor').classList.remove('hidden');
+      $('profileName').value = '';
+      $('profileTargets').value = '1.1.1.1:443, 8.8.8.8:443';
+      $('profileName').focus();
+      $('profileSaveBtn').dataset.new = '1';
+    };
+    $('profileSaveBtn').onclick = function () {
+      var isNew = this.dataset.new === '1';
+      var id = isNew ? '' : $('profileSelect').value;
+      var body = {
+        id: id,
+        name: $('profileName').value,
+        targets: $('profileTargets').value.split(',').map(function (x) { return x.trim(); }).filter(Boolean)
+      };
+      api('/api/profiles/save', {method: 'POST', body: JSON.stringify(body)})
+        .then(function (r) {
+          delete $('profileSaveBtn').dataset.new;
+          applyState(r.state);
+          if (r.profile) {
+            $('profileSelect').value = r.profile.id;
+            return selectProfile(r.profile.id);
+          }
+        })
+        .then(function () { toast('Профиль сохранён'); syncProfileEditor(); })
+        .catch(function (err) { toast(err.message, true); });
+    };
+    $('profileDeleteBtn').onclick = function () {
+      var id = $('profileSelect').value;
+      if (!id) return;
+      api('/api/profiles/delete', {method: 'POST', body: JSON.stringify({id: id})})
+        .then(function (r) { applyState(r.state); delete $('profileSaveBtn').dataset.new; toast('Профиль удалён'); })
+        .catch(function (err) { toast(err.message, true); });
+    };
+
+    $('powerBtn').onclick = function () {
+      if (busy || !state) return;
+      var t = state.tunnel || {};
+      var path = t.connected ? '/api/tunnel/disconnect' : '/api/tunnel/connect';
+      var done = setBusy($('powerBtn'), '');
+      busy = true;
+      api(path, {method: 'POST', body: JSON.stringify({})})
+        .then(function (r) { applyState(r.state); toast(t.connected ? 'Туннель отключён' : 'Туннель подключён'); })
+        .catch(function (err) { toast(err.message, true); })
+        .then(function () { busy = false; done(); renderTunnel(); });
+    };
+
+    $('diagBtn').onclick = function () {
+      if (busy) return;
+      var done = setBusy($('diagBtn'), 'Диагностика…');
+      busy = true; renderTunnel();
+      var out = $('diagResult');
+      out.classList.remove('hidden');
+      out.textContent = 'Проверяем DNS, HTTPS и UDP-рукопожатия…';
+      api('/api/diagnostics', {method: 'POST', body: JSON.stringify({})})
+        .then(function (r) { out.textContent = (r && r.report) || 'Нет данных'; })
+        .catch(function (err) { out.textContent = 'Ошибка: ' + err.message; })
+        .then(function () { busy = false; done(); renderTunnel(); });
+    };
+  }
+
+  function init() {
+    bind();
+    api('/api/state').then(applyState).catch(function (err) {
+      toast('Не удалось загрузить состояние: ' + err.message, true);
+    });
+    $('services').appendChild(el('div', 'empty', 'Нажмите «Проверить сервисы».'));
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+</body>
+</html>
