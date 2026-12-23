@@ -40,7 +40,7 @@ object Optimizer {
                 )
             )
         } else {
-            val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint)
+            val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint).take(120)
             val rawIsAmnezia = ConfigTools.isAmneziaRaw(base.raw)
             val awgRaw = if (rawIsAmnezia) base.raw else ConfigTools.withAmneziaObfuscation(base.raw)
             val awgParsed = if (rawIsAmnezia) parsed else ConfigTools.parse(awgRaw)
@@ -49,8 +49,8 @@ object Optimizer {
                 return WarpProbe.probeEndpoints(
                     parsed = parsedInfo,
                     endpoints = endpoints,
-                    timeoutMs = 1000,
-                    parallelism = 10,
+                    timeoutMs = 800,
+                    parallelism = 24,
                     stopOnFirstSuccess = false,
                     onProgress = { checked, total ->
                         onProgress("Проверка $label (handshake): $checked/$total…")

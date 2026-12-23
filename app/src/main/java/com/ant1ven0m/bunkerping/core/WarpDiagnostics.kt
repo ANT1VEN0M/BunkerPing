@@ -38,18 +38,19 @@ object WarpDiagnostics {
             return@withContext lines.joinToString("\n")
         }
 
-        val endpoints = WarpProbe.PRIORITY_ENDPOINTS.take(6)
+        // Разнообразная выборка: разные хосты /24, порты (включая нестандартные) и IPv6.
+        val endpoints = WarpProbe.diagnosticsEndpoints(parsed.endpoint, 64)
         val rawIsAmnezia = ConfigTools.isAmneziaRaw(cfg.raw)
         if (!rawIsAmnezia) {
             lines.add("")
-            lines.add("UDP WireGuard (handshake):")
+            lines.add("UDP WireGuard (handshake, ${endpoints.size} адресов):")
             lines.addAll(probeLines(parsed, endpoints))
         }
-        val awgRaw = if (rawIsAmnezia) cfg.raw else ConfigTools.withAmneziaObfuscation(cfg.raw)
+        val awgRaw = ConfigTools.withAmneziaMask(cfg.raw, WarpMasks.randomRuQuicI1())
         val awgParsed = runCatching { ConfigTools.parse(awgRaw) }.getOrNull()
         if (awgParsed != null) {
             lines.add("")
-            lines.add("UDP AmneziaWG (QUIC I1 + junk):")
+            lines.add("UDP AmneziaWG (QUIC RU SNI + junk, ${endpoints.size} адресов):")
             lines.addAll(probeLines(awgParsed, endpoints))
         }
         lines.add("")
@@ -92,17 +93,33 @@ object WarpDiagnostics {
         val outcomes = WarpProbe.probeEndpoints(
             parsed = parsed,
             endpoints = endpoints,
-            timeoutMs = 1200,
-            parallelism = endpoints.size.coerceAtLeast(1),
+            timeoutMs = 900,
+            parallelism = 32,
             stopOnFirstSuccess = false,
         )
-        return endpoints.map { ep ->
-            val o = outcomes.firstOrNull { it.endpoint == ep }
-            if (o?.ok == true && o.rttMs != null) {
-                "  $ep — OK ${"%.0f".format(o.rttMs)} мс"
-            } else {
-                "  $ep — ${o?.error ?: "нет ответа"}"
+        val ok = outcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
+        val failures = outcomes.filter { !it.ok }
+            .groupingBy { WarpProbe.errorLabel(it.error) }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+        val summary = buildString {
+            append("  Проверено ${outcomes.size}: OK ${ok.size}")
+            if (failures.isNotEmpty()) {
+                append("; ")
+                append(failures.joinToString(", ") { "${it.key}: ${it.value}" })
             }
         }
+        val out = mutableListOf(summary)
+        ok.take(8).forEach { o ->
+            out.add("  OK ${o.endpoint} — ${"%.0f".format(o.rttMs ?: 0.0)} мс")
+        }
+        if (ok.size > 8) out.add("  … ещё ${ok.size - 8} рабочих")
+        if (ok.isEmpty()) {
+            out.add("  Примеры: " + outcomes.take(4).joinToString("; ") {
+                "${it.endpoint} — ${WarpProbe.errorLabel(it.error)}"
+            })
+        }
+        return out
     }
 }

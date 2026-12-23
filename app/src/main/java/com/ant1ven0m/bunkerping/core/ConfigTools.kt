@@ -88,9 +88,20 @@ object ConfigTools {
      * QUIC-имитацию I1 и junk-пакеты. Сервер Cloudflare WARP принимает такие
      * пакеты, а DPI в мобильных сетях часто пропускает их как QUIC.
      */
-    fun withAmneziaObfuscation(raw: String): String {
+    fun withAmneziaObfuscation(raw: String): String =
+        applyAmnezia(raw, AmneziaPresets.Mimic.QUIC.i1, replaceExisting = false)
+
+    /**
+     * Заменяет I1 (и junk-параметры) на указанную маску, даже если конфиг уже
+     * содержит AmneziaWG-поля. Нужно для ротации QUIC-маски с российским SNI
+     * в существующих WARP-конфигах.
+     */
+    fun withAmneziaMask(raw: String, i1Spec: String): String =
+        applyAmnezia(raw, i1Spec, replaceExisting = true)
+
+    private fun applyAmnezia(raw: String, i1Spec: String, replaceExisting: Boolean): String {
         val clean = raw.trim().replace("\r\n", "\n").replace("\r", "\n")
-        if (isAmneziaRaw(clean) && runCatching {
+        if (!replaceExisting && isAmneziaRaw(clean) && runCatching {
                 Config.parseQuickString(clean).`interface`.i1?.isNotBlank() == true
             }.getOrDefault(false)
         ) return clean
@@ -120,7 +131,7 @@ object ConfigTools {
             "H2 = 2",
             "H3 = 3",
             "H4 = 4",
-            "I1 = ${AmneziaPresets.Mimic.QUIC.i1}",
+            "I1 = $i1Spec",
         )
         lines.addAll(ifaceIndex + 1, block)
         return lines.joinToString("\n").trim() + "\n"

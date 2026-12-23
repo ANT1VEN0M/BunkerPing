@@ -280,23 +280,23 @@ object Core {
         parsed: ParsedConfigInfo,
         onProgress: (String) -> Unit,
     ): Result<Unit> {
-        val candidates = WarpProbe.candidateEndpoints(parsed.endpoint)
+        val allCandidates = WarpProbe.candidateEndpoints(parsed.endpoint)
+        val batchSize = 24
         val rawIsAmnezia = ConfigTools.isAmneziaRaw(config.raw)
         val plainVariant = if (rawIsAmnezia) null else WarpVariant("WG", config.raw, parsed)
-        val awgVariant = if (rawIsAmnezia) {
-            WarpVariant("AmneziaWG", config.raw, parsed)
-        } else {
-            val rawAwg = ConfigTools.withAmneziaObfuscation(config.raw)
-            WarpVariant("AmneziaWG", rawAwg, ConfigTools.parse(rawAwg))
-        }
+        // Каждое подключение получает свежую QUIC-маску с российским SNI:
+        // одинаковый I1 у всех установок — лишний признак для DPI.
+        val rawAwg = ConfigTools.withAmneziaMask(config.raw, WarpMasks.randomRuQuicI1())
+        val awgVariant = WarpVariant("AmneziaWG", rawAwg, ConfigTools.parse(rawAwg))
 
         suspend fun probeVariant(variant: WarpVariant, maxBatches: Int): List<WarpProbe.Outcome> {
             onProgress("Проверка ${variant.label} (handshake)…")
+            val subset = allCandidates.take(maxBatches * batchSize)
             return WarpProbe.probeEndpoints(
                 parsed = variant.parsed,
-                endpoints = candidates,
-                timeoutMs = 950,
-                parallelism = 12,
+                endpoints = subset,
+                timeoutMs = 900,
+                parallelism = batchSize,
                 stopOnFirstSuccess = true,
                 maxBatches = maxBatches,
                 onProgress = { checked, total ->
@@ -307,11 +307,13 @@ object Core {
 
         var plainWorking: List<WarpProbe.Outcome> = emptyList()
         if (plainVariant != null) {
-            plainWorking = probeVariant(plainVariant, maxBatches = 1)
+            plainWorking = probeVariant(plainVariant, maxBatches = 2)
         }
         var awgWorking: List<WarpProbe.Outcome> = emptyList()
         if (plainVariant == null || plainWorking.none { it.ok }) {
-            awgWorking = probeVariant(awgVariant, maxBatches = 2)
+            // Для AmneziaWG-конфигов это основной путь: 4 батча по 24 адреса
+            // (разные хосты /24, 56 портов, IPv6), ~4 секунды.
+            awgWorking = probeVariant(awgVariant, maxBatches = 4)
         }
 
         val attempts = mutableListOf<WarpAttempt>()
@@ -331,11 +333,12 @@ object Core {
 
         val hasWorkingProbe = attempts.isNotEmpty()
         if (!hasWorkingProbe) {
-            // Быстрый probe не получил ответа: всё равно пробуем туннелем самые вероятные пары.
-            for (ep in WarpProbe.PRIORITY_ENDPOINTS.take(5)) addAttempt(awgVariant, ep)
-            if (plainVariant != null) {
-                for (ep in WarpProbe.PRIORITY_ENDPOINTS.take(2)) addAttempt(plainVariant, ep)
-            }
+            // Быстрый probe не получил ответа: всё равно пробуем туннелем несколько
+            // разных пар, включая ещё не проверенные адреса за пределами выборки.
+            val fallback = (WarpProbe.PRIORITY_ENDPOINTS.take(2) + allCandidates.drop(4 * batchSize).take(3))
+                .distinct()
+            for (ep in fallback) addAttempt(awgVariant, ep)
+            if (plainVariant != null) addAttempt(plainVariant, WarpProbe.PRIORITY_ENDPOINTS.first())
         } else {
             // Страховка: на лучших эндпоинтах пробуем и второй режим (WG/AmneziaWG).
             val bestEndpoints = attempts.take(3).map { it.endpoint }.distinct()
@@ -385,7 +388,7 @@ object Core {
         activeModel = null
         val suffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
         return Result.failure(IllegalStateException(
-            "WARP не ответил на рукопожатие$suffix. Проверьте сеть или переключите Wi-Fi/мобильный интернет."
+            "WARP не ответил на рукопожатие$suffix. Нажмите «Диагностика WARP», проверьте сеть или переключите Wi-Fi/мобильный интернет."
         ))
     }
 

@@ -1,7 +1,6 @@
 package com.ant1ven0m.bunkerping.core
 
 import android.util.Base64
-import com.wgtunnel.parser.AmneziaPresets
 import com.wgtunnel.parser.crypto.Key
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -128,7 +127,7 @@ object WarpApi {
                     appendLine("H2 = 2")
                     appendLine("H3 = 3")
                     appendLine("H4 = 4")
-                    appendLine("I1 = ${AmneziaPresets.Mimic.QUIC.i1}")
+                    appendLine("I1 = ${WarpMasks.randomRuQuicI1()}")
                     appendLine()
                     appendLine("[Peer]")
                     appendLine("PublicKey = $peerPub")

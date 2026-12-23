@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
@@ -22,34 +23,69 @@ import java.security.SecureRandom
  * с ключами из конфига и ожидается handshake response (type 2).
  */
 object WarpProbe {
-    val WARP_EDGES = listOf(
-        "162.159.195.1",
-        "188.114.96.1",
-        "188.114.97.1",
-        "188.114.98.1",
-        "188.114.99.1",
-        "162.159.192.1",
-        "162.159.192.2",
-        "162.159.193.1",
+    /**
+     * UDP-порты, на которых отвечает Cloudflare WARP (каталог ByeByeRKN).
+     * Сначала самые распространённые, затем остальные — чтобы заблокированный
+     * стандартный порт не мешал найти рабочий.
+     */
+    val WARP_PORTS = listOf(
+        2408, 500, 1701, 4500, 880, 894, 988,
+        854, 859, 864, 878, 890, 891, 903, 908, 928, 934, 939, 942, 943,
+        945, 946, 955, 968, 987, 1002, 1010, 1014, 1018, 1070, 1074, 1180,
+        1387, 1843, 2371, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233,
+        5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
+        443,
     )
-    val WARP_PORTS = listOf(880, 2408, 500, 1701, 4500, 443)
 
-    /** Проверенные на практике приоритетные пары edge:port (AmneziaWG и обычный WG). */
+    /** Префиксы /24, где отвечают WARP-эндпоинты (162.159.204.x не отвечает). */
+    val WARP_PREFIXES = listOf(
+        "188.114.96.", "188.114.97.", "188.114.98.", "188.114.99.",
+        "162.159.192.", "162.159.195.",
+        "8.6.112.", "8.34.70.", "8.34.146.", "8.35.211.",
+        "8.39.125.", "8.39.204.", "8.39.214.", "8.47.69.",
+    )
+
+    /** IPv6-префиксы WARP: в последних 32 битах зашит IPv4 (a29f:c001 = 162.159.192.1). */
+    val WARP_IPV6_PREFIXES = listOf(
+        "2606:4700:d0::a29f:c0",
+        "2606:4700:d1::a29f:c0",
+        "2606:4700:d0::a29f:c3",
+        "2606:4700:d1::a29f:c3",
+    )
+
+    /** Базовые IPv4-хосты (по три на префикс). */
+    val WARP_EDGES: List<String> = buildList {
+        WARP_PREFIXES.forEach { p -> add("${p}1") }
+        WARP_PREFIXES.forEach { p -> add("${p}2"); add("${p}3") }
+    }
+
+    /**
+     * Приоритетные пары edge:port: разные хосты/порты и IPv6, чтобы за один
+     * короткий батч проверить несколько независимых маршрутов.
+     */
     val PRIORITY_ENDPOINTS = listOf(
-        "188.114.96.1:880",
         "188.114.96.1:2408",
-        "162.159.192.1:880",
-        "162.159.195.1:880",
+        "162.159.192.1:500",
+        "8.39.125.1:880",
         "162.159.195.1:2408",
-        "162.159.195.1:443",
-        "188.114.96.1:443",
+        "188.114.96.1:880",
+        "8.34.70.1:500",
         "162.159.192.1:2408",
-        "162.159.193.1:880",
-        "188.114.97.1:880",
-        "162.159.195.1:500",
+        "188.114.97.1:1701",
+        "8.6.112.1:1701",
+        "162.159.195.1:880",
+        "8.47.69.1:4500",
         "188.114.96.1:500",
-        "162.159.192.2:880",
+        "8.34.146.1:2408",
+        "162.159.192.1:1701",
         "188.114.98.1:880",
+        "8.35.211.1:1701",
+        "162.159.195.1:500",
+        "8.39.204.1:880",
+        "8.39.214.1:500",
+        "188.114.96.1:894",
+        "[2606:4700:d0::a29f:c001]:2408",
+        "[2606:4700:d1::a29f:c001]:500",
     )
 
     data class Outcome(
@@ -59,34 +95,85 @@ object WarpProbe {
         val rttMs: Double? = null,
         val error: String? = null,
     ) {
-        val endpoint: String get() = "$host:$port"
+        val endpoint: String get() = endpointString(host, port)
+    }
+
+    fun endpointString(host: String, port: Int): String =
+        if (host.contains(':')) "[$host]:$port" else "$host:$port"
+
+    /**
+     * Хосты для скана: сначала .1 из всех префиксов, затем .2/.3, случайные
+     * адреса в /24 (обходят блокировку по конкретному IP) и IPv6.
+     */
+    fun scanHosts(extraHosts: List<String> = emptyList()): List<String> {
+        val random = SecureRandom()
+        val out = LinkedHashSet<String>()
+        extraHosts.forEach { out.add(it) }
+        WARP_PREFIXES.forEach { p -> out.add("${p}1") }
+        WARP_PREFIXES.forEach { p -> out.add("${p}2"); out.add("${p}3") }
+        WARP_PREFIXES.forEach { p -> out.add("${p}${4 + random.nextInt(251)}") }
+        WARP_IPV6_PREFIXES.forEach { p ->
+            out.add(p + "01")
+            out.add(p + "02")
+            out.add(p + "%02x".format(1 + random.nextInt(254)))
+        }
+        return out.toList()
     }
 
     fun candidateEndpoints(currentEndpoint: String?): List<String> {
         val out = LinkedHashSet<String>()
         val current = currentEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+        var currentHost: String? = null
         if (current != null) {
             val parts = ConfigTools.splitEndpoint(current)
             val host = parts?.first
             val port = parts?.second?.toIntOrNull()
             if (host != null && port != null) {
-                out.add("$host:$port")
-                if (isWarpHost(host)) {
-                    for (p in WARP_PORTS) out.add("$host:$p")
-                }
+                out.add(endpointString(host, port))
+                if (isWarpHost(host)) currentHost = host
             }
         }
-        // Приоритетные пары (сначала рабочие 880/2408), затем остальные edge/порты.
         out.addAll(PRIORITY_ENDPOINTS)
-        for (port in WARP_PORTS) {
-            for (edge in WARP_EDGES) out.add("$edge:$port")
+        // Решётка host × port: в каждом подряд идущем батче разные хосты и
+        // циклически сдвинутые порты, так что выборка быстро покрывает всё.
+        val hosts = scanHosts(listOfNotNull(currentHost))
+        val ports = WARP_PORTS
+        for (round in ports.indices) {
+            for (h in hosts.indices) {
+                val port = ports[(round + h) % ports.size]
+                out.add(endpointString(hosts[h], port))
+            }
         }
         return out.toList()
     }
 
-    fun isWarpHost(host: String): Boolean =
-        host in WARP_EDGES || host.startsWith("162.159.19") || host.startsWith("162.159.20") ||
-            host.startsWith("188.114.9") || host == "engage.cloudflareclient.com"
+    /** Компактная, но разнообразная выборка для диагностики. */
+    fun diagnosticsEndpoints(currentEndpoint: String?, limit: Int = 64): List<String> =
+        candidateEndpoints(currentEndpoint).take(limit)
+
+    fun isWarpHost(host: String): Boolean {
+        val h = host.trim().removePrefix("[").removeSuffix("]")
+        if (h.equals("engage.cloudflareclient.com", ignoreCase = true)) return true
+        if (h.contains(':')) {
+            val lower = h.lowercase()
+            return lower.startsWith("2606:4700:d0::a29f:") || lower.startsWith("2606:4700:d1::a29f:")
+        }
+        return WARP_PREFIXES.any { h.startsWith(it) } ||
+            h.startsWith("162.159.193.") || h.startsWith("162.159.204.")
+    }
+
+    fun errorLabel(error: String?): String {
+        val e = error?.trim().orEmpty()
+        return when {
+            e.isEmpty() -> "нет ответа"
+            e.equals("таймаут", ignoreCase = true) -> "таймаут"
+            e.contains("PortUnreachable", ignoreCase = true) ||
+                e.contains("UDP недоступен", ignoreCase = true) -> "UDP недоступен (ICMP)"
+            e.contains("unreachable", ignoreCase = true) -> "нет маршрута"
+            e.contains("Permission", ignoreCase = true) || e.contains("EACCES", ignoreCase = true) -> "нет доступа"
+            else -> e
+        }
+    }
 
     /**
      * Проверяет эндпоинты батчами. При [stopOnFirstSuccess] возвращает батч,
@@ -163,7 +250,7 @@ object WarpProbe {
             val obfuscation = buildObfuscationPackets(iface)
             val address = InetSocketAddress(host, port)
             val started = System.nanoTime()
-            DatagramSocket().use { socket ->
+            openSocket(host).use { socket ->
                 socket.connect(address)
                 fun sendInitiationSequence(sendObfuscation: Boolean) {
                     if (sendObfuscation) {
@@ -219,9 +306,31 @@ object WarpProbe {
                 }
             }
         } catch (e: Exception) {
-            outcome = Outcome(host, port, false, error = e.javaClass.simpleName)
+            outcome = Outcome(host, port, false, error = describeProbeError(e))
         }
         return outcome ?: Outcome(host, port, false, error = "таймаут")
+    }
+
+    private fun openSocket(host: String): DatagramSocket {
+        val socket = DatagramSocket(null)
+        val bindAddr = if (host.contains(':')) InetAddress.getByName("::") else InetAddress.getByName("0.0.0.0")
+        socket.bind(InetSocketAddress(bindAddr, 0))
+        return socket
+    }
+
+    private fun describeProbeError(e: Exception): String {
+        val msg = e.message.orEmpty()
+        return when {
+            msg.contains("unreachable", ignoreCase = true) ||
+                msg.contains("No route to host", ignoreCase = true) -> "нет маршрута"
+            msg.contains("Permission", ignoreCase = true) ||
+                msg.contains("EACCES", ignoreCase = true) -> "нет доступа"
+            e is java.net.PortUnreachableException -> "UDP недоступен (ICMP)"
+            msg.contains("Port unreachable", ignoreCase = true) ||
+                msg.contains("Connection refused", ignoreCase = true) -> "UDP недоступен (ICMP)"
+            e is java.net.SocketException && msg.isNotBlank() -> "SocketException: ${msg.take(50)}"
+            else -> e.javaClass.simpleName
+        }
     }
 
     /**
