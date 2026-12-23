@@ -3,7 +3,6 @@ package com.ant1ven0m.bunkerping
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -15,6 +14,7 @@ import android.os.Bundle
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -35,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -42,40 +43,46 @@ import kotlinx.coroutines.withContext
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private lateinit var rootView: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var statusDetail: TextView
-    private var lastSnapshot: StateSnapshot? = null
     private lateinit var configsBox: LinearLayout
     private lateinit var profilesSpinner: Spinner
     private lateinit var targetsText: TextView
     private lateinit var connectButton: Button
+    private lateinit var connectHint: TextView
     private lateinit var busyText: TextView
     private lateinit var resultBox: LinearLayout
 
     private var profilesAdapter: ArrayAdapter<String>? = null
     private var updatingSpinner = false
+    private var spinnerListenerSet = false
     private var pendingConnect: StoredConfig? = null
     private var lastResultShown: OptimizationResult? = null
-    private var spinnerListenerSet = false
+    private var lastSnapshot: StateSnapshot? = null
+    private var progressMessage: String = ""
 
     private val openDocRequest = 1001
     private val vpnRequest = 1002
     private val notifRequest = 1003
 
     companion object {
-        private val COL_BG = Color.parseColor("#06080B")
-        private val COL_CARD = Color.parseColor("#101822")
-        private val COL_CARD_SEL = Color.parseColor("#0E2A33")
-        private val COL_ACCENT = Color.parseColor("#22D3EE")
-        private val COL_TEXT = Color.parseColor("#E6F1FF")
-        private val COL_MUTED = Color.parseColor("#8CA3BA")
-        private val COL_DANGER = Color.parseColor("#F87171")
-        private val COL_OK = Color.parseColor("#34D399")
+        private val COL_BG = Color.parseColor("#050506")
+        private val COL_BAR = Color.parseColor("#0B0B0D")
+        private val COL_CARD = Color.parseColor("#121216")
+        private val COL_CARD_SEL = Color.parseColor("#260B0D")
+        private val COL_BORDER = Color.parseColor("#26262C")
+        private val COL_ACCENT = Color.parseColor("#E11D2E")
+        private val COL_ACCENT_SOFT = Color.parseColor("#3A1015")
+        private val COL_TEXT = Color.parseColor("#F4F4F5")
+        private val COL_MUTED = Color.parseColor("#9A9AA3")
+        private val COL_WARN = Color.parseColor("#FFB020")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
+        applySystemInsets()
         observeState()
         handleIntent(intent)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -97,6 +104,31 @@ class MainActivity : Activity() {
         uiScope.cancel()
     }
 
+    private fun applySystemInsets() {
+        window.statusBarColor = COL_BG
+        window.navigationBarColor = COL_BG
+        if (Build.VERSION.SDK_INT >= 35) {
+            window.setDecorFitsSystemWindows(false)
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.isNavigationBarContrastEnforced = false
+            }
+            rootView.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+            rootView.requestApplyInsets()
+        } else {
+            rootView.setPadding(0, 0, 0, 0)
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+        }
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun rounded(color: Int, strokeColor: Int? = null, radiusDp: Int = 14): GradientDrawable {
@@ -114,50 +146,82 @@ class MainActivity : Activity() {
         if (bold) typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    private fun button(label: String, accent: Boolean = false): Button {
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(if (accent) Color.parseColor("#041317") else COL_TEXT)
-            background = rounded(if (accent) COL_ACCENT else Color.parseColor("#1B2836"), null, 12)
-            minHeight = dp(44)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
+    private fun primaryButton(label: String): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 15f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setTextColor(Color.WHITE)
+        background = rounded(COL_ACCENT, null, 14)
+        minHeight = dp(50)
+        setPadding(dp(16), dp(10), dp(16), dp(10))
+        stateListAnimator = null
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
     }
 
-    private fun row(): LinearLayout = LinearLayout(this).apply {
+    private fun secondaryButton(label: String): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 14f
+        setTextColor(COL_TEXT)
+        background = rounded(Color.parseColor("#1A1A20"), COL_BORDER, 12)
+        minHeight = dp(46)
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        stateListAnimator = null
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun rowButton(label: String, primary: Boolean = false): Button =
+        (if (primary) primaryButton(label) else secondaryButton(label)).apply {
+            textSize = 13.5f
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+                marginEnd = dp(4)
+                marginStart = dp(4)
+            }
+        }
+
+    private fun buttonRow(vararg buttons: Button): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) }
+        ).apply { bottomMargin = dp(4) }
+        buttons.forEach { addView(it) }
     }
 
     private fun sectionTitle(text: String): TextView = TextView(this).apply {
-        this.text = text
-        style(16f, COL_TEXT, true)
-        setPadding(0, dp(14), 0, dp(8))
+        this.text = text.uppercase()
+        style(12f, COL_MUTED, true)
+        letterSpacing = 0.12f
+        setPadding(dp(2), dp(18), 0, dp(8))
     }
 
     private fun buildUi() {
-        val scroll = ScrollView(this)
-        scroll.setBackgroundColor(COL_BG)
-        val root = LinearLayout(this).apply {
+        rootView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(28))
+            setBackgroundColor(COL_BG)
         }
-        scroll.addView(root)
 
-        val header = TextView(this).apply {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(COL_BG)
+            isFillViewport = true
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(24))
+        }
+        scroll.addView(content)
+
+        // Шапка
+        content.addView(TextView(this).apply {
             text = "BunkerPing"
             style(26f, COL_ACCENT, true)
-        }
-        root.addView(header)
-        root.addView(TextView(this).apply {
-            text = "Автоподбор WARP / AmneziaWG под вашу сеть и игры"
+        })
+        content.addView(TextView(this).apply {
+            text = "WARP · AmneziaWG · низкий пинг"
             style(12f, COL_MUTED)
             setPadding(0, dp(2), 0, dp(12))
         })
@@ -165,89 +229,106 @@ class MainActivity : Activity() {
         // Статус
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD, Color.parseColor("#1E2B3A"))
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = rounded(COL_CARD, COL_BORDER)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         statusText = TextView(this).apply { text = "Отключено"; style(18f, COL_TEXT, true) }
         statusDetail = TextView(this).apply {
-            text = "Проверка сети…"; style(12f, COL_MUTED); setPadding(0, dp(4), 0, 0)
+            text = "Сеть: проверка…"; style(12f, COL_MUTED); setPadding(0, dp(4), 0, 0)
         }
         statusCard.addView(statusText)
         statusCard.addView(statusDetail)
-        root.addView(statusCard)
-
-        // Конфиги
-        root.addView(sectionTitle("Конфиги"))
-        configsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(configsBox)
-
-        val importRow = row()
-        importRow.addView(button("Импорт файла").apply { setOnClickListener { pickFile() } })
-        importRow.addView(button("Из буфера").apply { setOnClickListener { importFromClipboard() } })
-        root.addView(importRow)
-
-        val warpRow = row()
-        warpRow.addView(button("WARP бесплатно", true).apply { setOnClickListener { registerWarp() } })
-        warpRow.addView(button("Удалить").apply { setOnClickListener { deleteSelected() } })
-        root.addView(warpRow)
+        content.addView(statusCard)
 
         // Профиль игры
-        root.addView(sectionTitle("Профиль игры"))
-        val card = LinearLayout(this).apply {
+        content.addView(sectionTitle("Профиль игры"))
+        val profileCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = rounded(COL_CARD, COL_BORDER)
+            setPadding(dp(12), dp(10), dp(12), dp(12))
         }
         profilesSpinner = Spinner(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        card.addView(profilesSpinner)
+        profileCard.addView(profilesSpinner)
         targetsText = TextView(this).apply {
             style(11f, COL_MUTED)
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(dp(4), dp(4), dp(4), dp(8))
         }
-        card.addView(targetsText)
-        val profileButtons = row()
-        profileButtons.addView(button("Изменить цели").apply { setOnClickListener { editProfileTargets() } })
-        profileButtons.addView(button("Замерить пинг").apply { setOnClickListener { measurePing() } })
-        card.addView(profileButtons)
-        card.addView(button("Автоподбор для этого профиля").apply {
-            setOnClickListener { runOptimize() }
-        })
-        root.addView(card)
-
-        // Управление
-        root.addView(sectionTitle("Подключение"))
-        val connectRow = row()
-        connectButton = button("Подключить", true).apply {
+        profileCard.addView(targetsText)
+        profileCard.addView(buttonRow(
+            rowButton("Изменить цели").apply { setOnClickListener { editProfileTargets() } },
+            rowButton("Замерить пинг").apply { setOnClickListener { measurePing() } }
+        ))
+        profileCard.addView(buttonRow(
+            rowButton("Автоподбор под профиль", true).apply {
+                setOnClickListener { runOptimize() }
+            }
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setOnClickListener { toggleConnect() }
-        }
-        connectRow.addView(connectButton)
-        root.addView(connectRow)
+        })
+        content.addView(profileCard)
 
-        busyText = TextView(this).apply {
-            visibility = View.GONE
-            style(12f, COL_ACCENT)
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        root.addView(busyText)
+        // Конфиги
+        content.addView(sectionTitle("Конфиги"))
+        configsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(configsBox)
 
-        root.addView(sectionTitle("Результат автоподбора"))
+        content.addView(buttonRow(
+            rowButton("Импорт файла").apply { setOnClickListener { pickFile() } },
+            rowButton("Из буфера").apply { setOnClickListener { importFromClipboard() } }
+        ))
+        content.addView(buttonRow(
+            rowButton("WARP бесплатно", true).apply { setOnClickListener { registerWarp() } },
+            rowButton("Удалить").apply { setOnClickListener { deleteSelected() } }
+        ))
+
+        // Результат автоподбора
+        content.addView(sectionTitle("Результат автоподбора"))
         resultBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(resultBox)
+        content.addView(resultBox)
 
-        root.addView(TextView(this).apply {
-            text = "Все конфиги и профили хранятся только на устройстве в зашифрованном виде (Android Keystore, AES-256-GCM). Телеметрии нет. Регистрация WARP отправляет в Cloudflare только публичный ключ, сгенерированный на телефоне."
+        content.addView(TextView(this).apply {
+            text = "Конфиги и профили хранятся только на устройстве и зашифрованы (AES-256-GCM, Android Keystore). Телеметрии нет. При регистрации WARP в Cloudflare уходит только публичный ключ, созданный на телефоне."
             style(11f, COL_MUTED)
-            setPadding(0, dp(20), 0, 0)
+            setPadding(dp(2), dp(18), dp(2), 0)
         })
 
-        setContentView(scroll)
+        // Нижняя панель с кнопкой подключения — всегда на экране
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COL_BAR)
+            setPadding(dp(16), dp(8), dp(16), dp(10))
+        }
+        busyText = TextView(this).apply {
+            visibility = View.GONE
+            style(12f, COL_TEXT)
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        connectHint = TextView(this).apply {
+            style(11f, COL_MUTED)
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        connectButton = primaryButton("ПОДКЛЮЧИТЬ VPN").apply {
+            minHeight = dp(54)
+            textSize = 15.5f
+            setOnClickListener { toggleConnect() }
+        }
+        bottomBar.addView(busyText)
+        bottomBar.addView(connectHint)
+        bottomBar.addView(connectButton)
+
+        rootView.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        rootView.addView(bottomBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        setContentView(rootView)
     }
 
     private fun observeState() {
@@ -270,8 +351,8 @@ class MainActivity : Activity() {
         }
         uiScope.launch {
             while (true) {
-                refreshNetwork()
-                kotlinx.coroutines.delay(4000)
+                delay(4000)
+                lastSnapshot?.let { render(it) }
             }
         }
     }
@@ -286,9 +367,24 @@ class MainActivity : Activity() {
         val lastResult: OptimizationResult?,
     )
 
+    private fun networkLabel(): String {
+        return runCatching {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            when {
+                caps == null -> "нет сети"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "сеть"
+            }
+        }.getOrDefault("сеть")
+    }
+
     private fun render(s: StateSnapshot) {
         lastSnapshot = s
-        // Статус
+
         val vpnLabel = when (val st = s.vpnState) {
             is Tunnel.State.Up.Healthy -> "Подключено"
             is Tunnel.State.Up.HandshakeFailure -> "Ожидание рукопожатия"
@@ -299,49 +395,43 @@ class MainActivity : Activity() {
         statusText.text = vpnLabel
         statusText.setTextColor(
             when (s.vpnState) {
-                is Tunnel.State.Up.Healthy -> COL_OK
-                is Tunnel.State.Up.HandshakeFailure -> Color.parseColor("#FBBF24")
-                Tunnel.State.Starting, Tunnel.State.Stopping -> COL_ACCENT
+                is Tunnel.State.Up.Healthy -> COL_ACCENT
+                is Tunnel.State.Up.HandshakeFailure -> COL_WARN
+                Tunnel.State.Starting, Tunnel.State.Stopping -> COL_TEXT
                 Tunnel.State.Down -> COL_TEXT
             }
         )
         val activeName = s.configs.firstOrNull { it.id == s.selectedId }?.name
         statusDetail.text = buildString {
-            append("Сеть: ")
-            append((Core.appContext.let { ctx ->
-                runCatching {
-                    val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-                    val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-                    when {
-                        caps == null -> "нет сети"
-                        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная"
-                        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                        else -> "сеть"
-                    }
-                }.getOrDefault("сеть")
-            }))
+            append("Сеть: ").append(networkLabel())
             if (s.vpnState !is Tunnel.State.Down && activeName != null) {
-                append(" · туннель: ")
-                append(activeName)
+                append(" · туннель: ").append(activeName)
             }
+        }
+        connectHint.text = when {
+            s.vpnState !is Tunnel.State.Down -> "Активный конфиг: ${activeName ?: "VPN"}"
+            activeName != null -> "Выбран конфиг: $activeName"
+            else -> "Сначала импортируйте конфиг или создайте WARP"
         }
 
         // Конфиги
         configsBox.removeAllViews()
         if (s.configs.isEmpty()) {
             configsBox.addView(TextView(this).apply {
-                text = "Конфигов пока нет. Импортируйте .conf или создайте бесплатный WARP."
+                text = "Конфигов пока нет. Нажмите «WARP бесплатно» или импортируйте .conf."
                 style(12f, COL_MUTED)
-                setPadding(dp(2), dp(6), dp(2), dp(10))
+                setPadding(dp(2), dp(4), dp(2), dp(8))
             })
         } else {
             s.configs.forEach { cfg ->
                 val selected = cfg.id == s.selectedId
                 val item = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = rounded(if (selected) COL_CARD_SEL else COL_CARD, if (selected) COL_ACCENT else null)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = rounded(
+                        if (selected) COL_CARD_SEL else COL_CARD,
+                        if (selected) COL_ACCENT else COL_BORDER
+                    )
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(8) }
@@ -406,25 +496,27 @@ class MainActivity : Activity() {
         }
 
         // Кнопка подключения
-        connectButton.text = if (s.vpnState is Tunnel.State.Down) "Подключить" else "Отключить"
-        connectButton.background = rounded(
-            if (s.vpnState is Tunnel.State.Down) COL_ACCENT else Color.parseColor("#3A1A1F"),
-            null, 12
-        )
-        connectButton.setTextColor(if (s.vpnState is Tunnel.State.Down) Color.parseColor("#041317") else COL_DANGER)
+        val isDown = s.vpnState is Tunnel.State.Down
+        connectButton.isEnabled = !s.busy
+        connectButton.alpha = if (s.busy) 0.6f else 1f
+        if (isDown) {
+            connectButton.text = "ПОДКЛЮЧИТЬ VPN"
+            connectButton.background = rounded(COL_ACCENT, null, 14)
+            connectButton.setTextColor(Color.WHITE)
+        } else {
+            connectButton.text = "ОТКЛЮЧИТЬ VPN"
+            connectButton.background = rounded(COL_ACCENT_SOFT, COL_ACCENT, 14)
+            connectButton.setTextColor(COL_ACCENT)
+        }
 
-        // Занятость
         busyText.visibility = if (s.busy || progressMessage.isNotBlank()) View.VISIBLE else View.GONE
         busyText.text = progressMessage.ifBlank { if (s.busy) "Выполняется…" else "" }
 
-        // Результат
         if (s.lastResult !== lastResultShown) {
             lastResultShown = s.lastResult
             renderResult(s.lastResult)
         }
     }
-
-    private var progressMessage: String = ""
 
     private fun setProgress(msg: String) {
         progressMessage = msg
@@ -436,14 +528,14 @@ class MainActivity : Activity() {
         resultBox.removeAllViews()
         if (res == null) {
             resultBox.addView(TextView(this).apply {
-                text = "Нажмите «Автоподбор»: приложение проверит WARP-эндпоинты, выберет лучший маршрут и создаст оптимизированный конфиг."
+                text = "Нажмите «Автоподбор под профиль»: приложение проверит WARP-эндпоинты, выберет лучший маршрут и создаст оптимизированный конфиг."
                 style(12f, COL_MUTED)
             })
             return
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(COL_CARD)
+            background = rounded(COL_CARD, COL_BORDER)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         card.addView(TextView(this).apply {
@@ -460,8 +552,8 @@ class MainActivity : Activity() {
         val best = res.chosen
         card.addView(TextView(this).apply {
             text = if (best != null) "Лучший эндпоинт: ${best.endpoint} · ${best.rtt.short()}"
-            else "Рабочих WARP-эндпоинтов не найдено, оставлен исходный конфиг."
-            style(12f, if (best != null) COL_OK else Color.parseColor("#FBBF24"))
+            else "Рабочих эндпоинтов не найдено, оставлен исходный конфиг."
+            style(12f, if (best != null) COL_ACCENT else COL_WARN, true)
             setPadding(0, dp(6), 0, dp(4))
         })
         res.candidates.take(6).forEachIndexed { i, c ->
@@ -471,10 +563,6 @@ class MainActivity : Activity() {
             })
         }
         resultBox.addView(card)
-    }
-
-    private fun refreshNetwork() {
-        lastSnapshot?.let { render(it) }
     }
 
     private fun toast(msg: String) {
@@ -550,7 +638,7 @@ class MainActivity : Activity() {
             if (text.isNullOrBlank()) {
                 toast("Не удалось прочитать файл")
             } else {
-                importRawConfig(text, "файл ${uri.lastPathSegment ?: ""}".trim())
+                importRawConfig(text, "файл")
             }
         }
     }
@@ -588,10 +676,9 @@ class MainActivity : Activity() {
         val body = text.substring(matched.length)
         val parts = body.split("#", limit = 2)
         val query = parts[0]
-        val name = parts.getOrNull(1)?.let { Uri.decode(it) }?.takeIf { it.isNotBlank() }
         val params = query.split("&").mapNotNull {
             val i = it.indexOf('=')
-            if (i > 0) it.substring(0, i) to Uri.decode(it.substring(i + 1)) else null
+            if (i > 0) it.substring(0, i).lowercase() to Uri.decode(it.substring(i + 1)) else null
         }.toMap()
         val priv = params["privatekey"] ?: params["private_key"] ?: params["key"]
         val addr = params["address"] ?: params["ip"]
@@ -615,9 +702,6 @@ class MainActivity : Activity() {
             appendLine("Endpoint = $endpoint")
         }
         importRawConfig(raw, "ссылка")
-        if (name != null) {
-            // имя из фрагмента применяется при следующем импорте; для простоты оставляем автоматическое.
-        }
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -693,7 +777,7 @@ class MainActivity : Activity() {
             setProgress("")
             val msg = buildString {
                 appendLine("Профиль: ${profile.name}")
-                appendLine("Сеть: ${Core.networkMonitor.networkLabel()}")
+                appendLine("Сеть: ${networkLabel()}")
                 appendLine()
                 results.forEach { r ->
                     appendLine("${r.target}")
