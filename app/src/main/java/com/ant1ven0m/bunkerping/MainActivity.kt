@@ -222,7 +222,7 @@ class MainActivity : Activity() {
             style(26f, COL_ACCENT, true)
         })
         content.addView(TextView(this).apply {
-            text = "WARP · AmneziaWG · низкий пинг"
+            text = "WARP · AmneziaWG · MASQUE · низкий пинг"
             style(12f, COL_MUTED)
             setPadding(0, dp(2), 0, dp(12))
         })
@@ -343,7 +343,7 @@ class MainActivity : Activity() {
         uiScope.launch {
             combine(
                 Core.configs, Core.selectedConfigId, Core.vpnState, Core.busy,
-                Core.selectedProfileId, Core.profiles, Core.lastResult
+                Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 StateSnapshot(
@@ -354,6 +354,7 @@ class MainActivity : Activity() {
                     profileId = values[4] as String?,
                     profiles = values[5] as List<GameProfile>,
                     lastResult = values[6] as OptimizationResult?,
+                    activeName = values[7] as String?,
                 )
             }.collect { render(it) }
         }
@@ -373,6 +374,7 @@ class MainActivity : Activity() {
         val profileId: String?,
         val profiles: List<GameProfile>,
         val lastResult: OptimizationResult?,
+        val activeName: String?,
     )
 
     private fun networkLabel(): String {
@@ -409,7 +411,8 @@ class MainActivity : Activity() {
                 Tunnel.State.Down -> COL_TEXT
             }
         )
-        val activeName = s.configs.firstOrNull { it.id == s.selectedId }?.name
+        val selectedName = s.configs.firstOrNull { it.id == s.selectedId }?.name
+        val activeName = if (s.vpnState !is Tunnel.State.Down) s.activeName ?: selectedName else selectedName
         statusDetail.text = buildString {
             append("Сеть: ").append(networkLabel())
             if (s.vpnState !is Tunnel.State.Down && activeName != null) {
@@ -417,7 +420,7 @@ class MainActivity : Activity() {
             }
         }
         connectHint.text = when {
-            s.vpnState !is Tunnel.State.Down -> "Активный конфиг: ${activeName ?: "VPN"}"
+            s.vpnState !is Tunnel.State.Down -> "Активный туннель: ${activeName ?: "VPN"}"
             activeName != null -> "Выбран конфиг: $activeName"
             else -> "Сначала импортируйте конфиг или создайте WARP"
         }

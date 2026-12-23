@@ -27,11 +27,11 @@ object WarpMasks {
     private const val TAG_LENGTH = 16
     private val random = SecureRandom()
 
+    /** Случайный популярный российский SNI для маскировки QUIC/TLS. */
+    fun randomRuSni(): String = RU_SNI[random.nextInt(RU_SNI.size)]
+
     /** Спецификация I1 для конфига AmneziaWG в формате парсера wgtunnel. */
-    fun randomRuQuicI1(): String {
-        val sni = RU_SNI[random.nextInt(RU_SNI.size)]
-        return "<b 0x${quicInitial(sni).toHex()}>"
-    }
+    fun randomRuQuicI1(): String = "<b 0x${quicInitial(randomRuSni()).toHex()}>"
 
     fun quicInitial(sni: String): ByteArray {
         val dcid = ByteArray(8).also(random::nextBytes)

@@ -10,8 +10,8 @@ android {
         applicationId = "com.ant1ven0m.bunkerping"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.2.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -35,7 +35,8 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // libmasque.so должен быть извлечён в nativeLibraryDir как исполняемый файл.
+            useLegacyPackaging = true
             excludes += listOf("lib/x86/**", "lib/x86_64/**")
         }
         resources {

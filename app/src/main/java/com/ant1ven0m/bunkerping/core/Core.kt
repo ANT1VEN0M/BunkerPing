@@ -58,6 +58,10 @@ object Core {
     @Volatile
     private var activeModel: TunnelModel? = null
 
+    /** Текущий активный туннель — MASQUE, а не wgtunnel. */
+    @Volatile
+    private var masqueOwned = false
+
     private data class WarpVariant(
         val label: String,
         val raw: String,
@@ -91,6 +95,8 @@ object Core {
 
         scope.launch {
             backend.status.collect { st ->
+                // Состояние wgtunnel не должно перетирать активный MASQUE-туннель.
+                if (masqueOwned || MasqueRuntime.phase.value != MasquePhase.IDLE) return@collect
                 val active = st.activeTunnels[TUNNEL_ID]
                 if (active == null) {
                     _vpnState.value = Tunnel.State.Down
@@ -98,6 +104,25 @@ object Core {
                 } else {
                     _vpnState.value = active.transportState
                     _activeName.value = active.tunnel?.name
+                }
+            }
+        }
+        scope.launch {
+            MasqueRuntime.phase.collect { phase ->
+                when (phase) {
+                    MasquePhase.CONNECTING -> if (masqueOwned) _vpnState.value = Tunnel.State.Starting
+                    MasquePhase.CONNECTED -> if (masqueOwned) _vpnState.value = Tunnel.State.Up.Healthy
+                    MasquePhase.FAILED -> if (masqueOwned) {
+                        masqueOwned = false
+                        _vpnState.value = Tunnel.State.Down
+                        _activeName.value = null
+                        MasqueController.stopAsync()
+                    }
+                    MasquePhase.IDLE -> if (masqueOwned) {
+                        masqueOwned = false
+                        _vpnState.value = Tunnel.State.Down
+                        _activeName.value = null
+                    }
                 }
             }
         }
@@ -244,6 +269,13 @@ object Core {
 
     private suspend fun startTunnel(config: StoredConfig, raw: String): Result<Unit> {
         val parsed = ConfigTools.parse(raw)
+        // Освобождаем TUN, если до этого работал MASQUE: одновременно может быть только один VPN.
+        if (MasqueRuntime.phase.value != MasquePhase.IDLE || masqueOwned) {
+            masqueOwned = false
+            MasqueController.stopAndWait()
+            if (_activeName.value?.startsWith("WARP MASQUE") == true) _activeName.value = null
+            _vpnState.value = Tunnel.State.Down
+        }
         if (backend.status.value.activeTunnels.isNotEmpty()) {
             backend.stopAllActiveTunnels()
         }
@@ -347,7 +379,10 @@ object Core {
             }
             for (ep in bestEndpoints) addAttempt(awgVariant, ep)
         }
-        val finalAttempts = attempts.take(8)
+        // При отсутствии рабочих probe ограничиваем UDP-попытки двумя, чтобы быстрее
+        // перейти к MASQUE (TCP 443) — основному пути при блокировке UDP.
+        val maxUdpAttempts = if (hasWorkingProbe) 3 else 2
+        val finalAttempts = attempts.take(maxUdpAttempts)
         var lastError: String? = null
 
         for ((index, attempt) in finalAttempts.withIndex()) {
@@ -386,10 +421,52 @@ object Core {
         }
         runCatching { backend.stopAllActiveTunnels() }
         activeModel = null
-        val suffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        val udpSuffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        onProgress("UDP WARP недоступен, пробуем MASQUE (TCP 443)…")
+        delay(350)
+        val masque = connectMasque(onProgress)
+        if (masque.isSuccess) {
+            selectConfig(config.id)
+            onProgress("")
+            return Result.success(Unit)
+        }
+        val masqueError = masque.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+            ?: "MASQUE не подключился"
         return Result.failure(IllegalStateException(
-            "WARP не ответил на рукопожатие$suffix. Нажмите «Диагностика WARP», проверьте сеть или переключите Wi-Fi/мобильный интернет."
+            "WARP не ответил на UDP-рукопожатие$udpSuffix. $masqueError. " +
+                "Нажмите «Диагностика WARP» и проверьте сеть или переключите Wi-Fi/мобильный интернет."
         ))
+    }
+
+    /** Регистрирует (один раз) MASQUE-устройство и поднимает туннель через TCP/QUIC. */
+    private suspend fun connectMasque(onProgress: (String) -> Unit): Result<Unit> {
+        var account = store.loadMasqueAccount()
+        if (account == null) {
+            onProgress("Регистрация MASQUE-устройства…")
+            val registered = WarpApi.registerMasque { msg -> onProgress(msg) }
+            account = registered.getOrElse { e ->
+                return Result.failure(
+                    IllegalStateException("MASQUE: ${e.message ?: "ошибка регистрации"}")
+                )
+            }
+            store.saveMasqueAccount(account)
+        }
+        val result = MasqueController.connect(account, onProgress)
+        return result.fold(
+            onSuccess = { route ->
+                masqueOwned = true
+                _activeName.value = "WARP MASQUE (${route.title})"
+                _vpnState.value = Tunnel.State.Up.Healthy
+                onProgress("")
+                Result.success(Unit)
+            },
+            onFailure = { e ->
+                masqueOwned = false
+                _vpnState.value = Tunnel.State.Down
+                _activeName.value = null
+                Result.failure(IllegalStateException(e.message ?: "MASQUE не подключился"))
+            },
+        )
     }
 
     private fun updateStoredConfig(updated: StoredConfig) {
@@ -402,9 +479,16 @@ object Core {
     suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
         _busy.value = true
         try {
-            return@withContext backend.stopAllActiveTunnels()
+            if (MasqueRuntime.phase.value != MasquePhase.IDLE || masqueOwned) {
+                masqueOwned = false
+                MasqueController.stopAndWait()
+            }
+            val result = backend.stopAllActiveTunnels()
+            _vpnState.value = Tunnel.State.Down
+            _activeName.value = null
+            result
         } catch (e: Exception) {
-            return@withContext Result.failure(IllegalStateException(ConfigTools.formatError(e)))
+            Result.failure(IllegalStateException(ConfigTools.formatError(e)))
         } finally {
             activeModel = null
             _busy.value = false

@@ -5,10 +5,14 @@ import kotlinx.coroutines.withContext
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Диагностика WARP для показа пользователю: DNS, TLS/HTTP до API регистрации
@@ -24,6 +28,11 @@ object WarpDiagnostics {
         API_HOSTS.forEach { host -> lines.add("  $host: ${checkDns(host)}") }
         lines.add("HTTPS API WARP:")
         API_HOSTS.forEach { host -> lines.add("  $host: ${checkHttps(host)}") }
+
+        lines.add("TCP/TLS для MASQUE (162.159.198.2:443, SNI yandex.ru):")
+        lines.add("  ${checkMasqueTls()}")
+        val hasMasque = runCatching { Core.store.loadMasqueAccount() }.getOrNull() != null
+        lines.add("MASQUE-аккаунт: ${if (hasMasque) "сохранён" else "нет (создастся при подключении)"}")
 
         val cfg = selected
         if (cfg == null) {
@@ -86,6 +95,36 @@ object WarpDiagnostics {
             }
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /**
+     * Проверяет TCP + TLS до MASQUE-эндпоинта Cloudflare с маскировочным SNI.
+     * Если этот путь проходит, MASQUE сможет подключиться даже при полной блокировке UDP.
+     */
+    private fun checkMasqueTls(): String {
+        var socket: SSLSocket? = null
+        return try {
+            val raw = SSLSocketFactory.getDefault().createSocket()
+            socket = (raw as SSLSocket).apply {
+                connect(InetSocketAddress("162.159.198.2", 443), 4_000)
+                soTimeout = 4_000
+                sslParameters = sslParameters.apply {
+                    serverNames = listOf(SNIHostName("yandex.ru"))
+                }
+            }
+            socket.startHandshake()
+            "OK, ${socket.session.protocol}"
+        } catch (e: Exception) {
+            when (e) {
+                is UnknownHostException -> "DNS не нашёл 162.159.198.2"
+                is SocketTimeoutException -> "таймаут соединения"
+                is SSLException -> "ошибка TLS (${e.javaClass.simpleName})"
+                is ConnectException -> "соединение отклонено"
+                else -> ConfigTools.formatError(e)
+            }
+        } finally {
+            runCatching { socket?.close() }
         }
     }
 
