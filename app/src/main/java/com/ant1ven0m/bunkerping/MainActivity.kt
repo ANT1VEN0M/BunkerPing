@@ -43,9 +43,11 @@ import android.widget.Toast
 import com.ant1ven0m.bunkerping.core.ConfigTools
 import com.ant1ven0m.bunkerping.core.Core
 import com.ant1ven0m.bunkerping.core.GameProfile
+import com.ant1ven0m.bunkerping.core.L10n
 import com.ant1ven0m.bunkerping.core.NetworkTester
 import com.ant1ven0m.bunkerping.core.OptimizationResult
 import com.ant1ven0m.bunkerping.core.PingResult
+import com.ant1ven0m.bunkerping.core.ServiceStatus
 import com.ant1ven0m.bunkerping.core.SplitMode
 import com.ant1ven0m.bunkerping.core.StoredConfig
 import com.ant1ven0m.bunkerping.core.WarpDiagnostics
@@ -70,6 +72,8 @@ class MainActivity : Activity() {
     private lateinit var profilesSpinner: Spinner
     private lateinit var targetsText: TextView
     private lateinit var routingSummary: TextView
+    private lateinit var servicesHint: TextView
+    private lateinit var servicesBox: LinearLayout
     private lateinit var connectButton: Button
     private lateinit var connectHint: TextView
     private lateinit var busyText: TextView
@@ -85,6 +89,10 @@ class MainActivity : Activity() {
     private var lastNoticeId: Long = 0L
     private var progressMessage: String = ""
     private var configsKey: String? = null
+    private var servicesKey: String? = null
+    private val wideLayout: Boolean by lazy {
+        resources.configuration.smallestScreenWidthDp >= 600
+    }
 
     private val openDocRequest = 1001
     private val vpnRequest = 1002
@@ -103,6 +111,26 @@ class MainActivity : Activity() {
         private val COL_TEXT = Color.parseColor("#F4F4F5")
         private val COL_MUTED = Color.parseColor("#8B8B94")
         private val COL_WARN = Color.parseColor("#FFB020")
+        private val COL_OK = Color.parseColor("#3DDC97")
+    }
+
+    private fun t(key: String, vararg args: Any?): String = L10n.t(key, *args)
+
+    /** Делает элемент доступным для управления пультом Android TV и подсвечивает фокус. */
+    private fun makeFocusable(view: View, radiusDp: Int = 16) {
+        view.isFocusable = true
+        view.setOnFocusChangeListener { v, hasFocus ->
+            v.foreground = if (hasFocus) {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(radiusDp).toFloat()
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), COL_ACCENT)
+                }
+            } else {
+                null
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -259,7 +287,8 @@ class MainActivity : Activity() {
         }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(28))
+            val side = if (wideLayout) dp(32) else dp(18)
+            setPadding(side, if (wideLayout) dp(22) else dp(14), side, dp(28))
         }
         scroll.addView(content)
 
@@ -289,7 +318,7 @@ class MainActivity : Activity() {
             includeFontPadding = false
         })
         titles.addView(TextView(this).apply {
-            text = "WARP · MASQUE · низкий пинг"
+            text = t("subtitle")
             style(11f, COL_MUTED)
             setPadding(0, dp(3), 0, 0)
             includeFontPadding = false
@@ -303,8 +332,9 @@ class MainActivity : Activity() {
             background = rounded(COL_SURFACE, COL_BORDER, 20)
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             stateListAnimator = null
-            contentDescription = "Ещё"
+            contentDescription = t("more")
             setOnClickListener { showMoreMenu() }
+            makeFocusable(this, 20)
         })
         content.addView(header)
 
@@ -321,17 +351,17 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
         statusCard.addView(TextView(this).apply {
-            text = "СТАТУС"
+            text = t("status").uppercase()
             style(10f, COL_MUTED, true)
             letterSpacing = 0.16f
         })
         statusText = TextView(this).apply {
-            text = "Отключено"
+            text = t("disconnected")
             style(23f, COL_TEXT, true)
             setPadding(0, dp(4), 0, 0)
         }
         statusDetail = TextView(this).apply {
-            text = "Сеть: проверка…"
+            text = t("network") + ": …"
             style(12f, COL_MUTED)
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(0, dp(4), 0, 0)
@@ -341,13 +371,14 @@ class MainActivity : Activity() {
         content.addView(statusCard)
 
         // Профиль игры
-        content.addView(sectionTitle("Профиль"))
+        content.addView(sectionTitle(t("profile")))
         val profileCard = card()
         profileCard.setPadding(dp(14), dp(10), dp(14), dp(14))
         profilesSpinner = Spinner(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
+            makeFocusable(this, 14)
         }
         profileCard.addView(profilesSpinner)
         targetsText = TextView(this).apply {
@@ -356,38 +387,68 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(2), dp(4), dp(12))
         }
         profileCard.addView(targetsText)
-        profileCard.addView(accentGhostButton("Автоподбор под профиль").apply {
+        profileCard.addView(accentGhostButton(t("auto_tune")).apply {
             minHeight = dp(48)
             textSize = 14f
             setOnClickListener { runOptimize() }
+            makeFocusable(this, 16)
         })
         content.addView(profileCard)
 
         // Маршрутизация и раздельный туннель
-        content.addView(sectionTitle("Маршрутизация"))
+        content.addView(sectionTitle(t("routing")))
         val routeCard = card().apply {
             setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnClickListener { showRoutingDialog() }
+            makeFocusable(this, 20)
         }
         routingSummary = TextView(this).apply {
-            text = "Весь трафик · Telegram, YouTube, игры"
+            text = t("routing_all")
             style(14.5f, COL_TEXT, true)
         }
         routeCard.addView(routingSummary)
         routeCard.addView(TextView(this).apply {
-            text = "Нажмите, чтобы настроить раздельный туннель по приложениям"
+            text = t("routing_hint")
             style(11f, COL_MUTED)
             setPadding(0, dp(3), 0, 0)
         })
         content.addView(routeCard)
 
+        // Сервисы: доступность и пинг через текущий конфиг
+        content.addView(sectionTitle(t("services")))
+        val servicesCard = card().apply {
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setOnClickListener {
+                Core.requestServiceRefresh()
+                toast(t("services_now"))
+            }
+            makeFocusable(this, 20)
+        }
+        servicesHint = TextView(this).apply {
+            text = t("services_hint")
+            style(11f, COL_MUTED)
+        }
+        servicesCard.addView(servicesHint)
+        servicesBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        servicesCard.addView(servicesBox)
+        content.addView(servicesCard)
+
         // Конфиги
-        content.addView(sectionTitle("Конфиги"))
+        content.addView(sectionTitle(t("configs")))
         configsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(configsBox)
         content.addView(buttonRow(
-            rowify(accentGhostButton("WARP бесплатно")).apply { setOnClickListener { registerWarp() } },
-            rowify(secondaryButton("Импорт")).apply { setOnClickListener { showImportMenu() } }
+            rowify(accentGhostButton(t("warp_free"))).apply {
+                setOnClickListener { registerWarp() }
+                makeFocusable(this, 16)
+            },
+            rowify(secondaryButton(t("import"))).apply {
+                setOnClickListener { showImportMenu() }
+                makeFocusable(this, 16)
+            }
         ).apply { setPadding(0, dp(4), 0, 0) })
 
         // Результат автоподбора (показывается только после подбора)
@@ -399,7 +460,7 @@ class MainActivity : Activity() {
         content.addView(resultBox)
 
         content.addView(TextView(this).apply {
-            text = "Конфиги и профили хранятся только на устройстве и зашифрованы (AES-256-GCM, Android Keystore). Телеметрии нет."
+            text = t("privacy")
             style(10.5f, COL_MUTED)
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(dp(4), dp(22), dp(4), 0)
@@ -421,12 +482,13 @@ class MainActivity : Activity() {
             setPadding(dp(4), 0, dp(4), dp(8))
             maxLines = 2
         }
-        connectButton = primaryButton("ПОДКЛЮЧИТЬ VPN").apply {
+        connectButton = primaryButton(t("connect")).apply {
             minHeight = dp(56)
             textSize = 15.5f
             letterSpacing = 0.04f
             background = accentFill(28)
             setOnClickListener { toggleConnect() }
+            makeFocusable(this, 28)
         }
         bottomBar.addView(busyText)
         bottomBar.addView(connectHint)
@@ -444,33 +506,34 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         setContentView(rootView)
+        profilesSpinner.requestFocus()
     }
 
     private fun showImportMenu() {
-        val items = arrayOf("Файл .conf", "Из буфера обмена")
+        val items = arrayOf(t("import_file"), t("import_clip"))
         AlertDialog.Builder(this)
-            .setTitle("Импорт конфига")
+            .setTitle(t("import_title"))
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> pickFile()
                     1 -> importFromClipboard()
                 }
             }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton(t("cancel"), null)
             .show()
     }
 
     private fun showMoreMenu() {
         val items = arrayOf(
-            "Диагностика WARP",
-            "MASQUE TCP 443",
-            "Замерить пинг",
-            "Изменить цели профиля",
-            "Маршрутизация и раздельный туннель",
-            "Удалить выбранный конфиг",
+            t("menu_diag"),
+            t("menu_masque"),
+            t("menu_ping"),
+            t("menu_targets"),
+            t("menu_routing"),
+            t("menu_delete"),
         )
         AlertDialog.Builder(this)
-            .setTitle("Ещё")
+            .setTitle(t("more"))
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> runDiagnostics()
@@ -481,7 +544,7 @@ class MainActivity : Activity() {
                     5 -> deleteSelected()
                 }
             }
-            .setNegativeButton("Закрыть", null)
+            .setNegativeButton(t("close"), null)
             .show()
     }
 
@@ -501,7 +564,7 @@ class MainActivity : Activity() {
             combine(
                 Core.configs, Core.selectedConfigId, Core.vpnState, Core.busy,
                 Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName,
-                Core.livePing, Core.splitMode, Core.splitPackages
+                Core.livePing, Core.splitMode, Core.splitPackages, Core.serviceStatuses
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 StateSnapshot(
@@ -516,6 +579,7 @@ class MainActivity : Activity() {
                     livePing = values[8] as PingResult?,
                     splitMode = values[9] as SplitMode,
                     splitPackages = values[10] as Set<String>,
+                    services = values[11] as List<ServiceStatus>,
                 )
             }.collect { render(it) }
         }
@@ -539,6 +603,7 @@ class MainActivity : Activity() {
         val livePing: PingResult?,
         val splitMode: SplitMode,
         val splitPackages: Set<String>,
+        val services: List<ServiceStatus>,
     )
 
     private fun networkLabel(): String {
@@ -546,25 +611,25 @@ class MainActivity : Activity() {
             val cm = getSystemService(android.net.ConnectivityManager::class.java)
             val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
             when {
-                caps == null -> "нет сети"
+                caps == null -> t("net_none")
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> t("net_cellular")
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
-                else -> "сеть"
+                else -> t("net_other")
             }
-        }.getOrDefault("сеть")
+        }.getOrDefault(t("net_other"))
     }
 
     private fun render(s: StateSnapshot) {
         lastSnapshot = s
 
-        val vpnLabel = when (val st = s.vpnState) {
-            is Tunnel.State.Up.Healthy -> "Подключено"
-            is Tunnel.State.Up.HandshakeFailure -> "Ожидание рукопожатия"
-            Tunnel.State.Starting -> "Подключение…"
-            Tunnel.State.Stopping -> "Отключение…"
-            Tunnel.State.Down -> "Отключено"
+        val vpnLabel = when (s.vpnState) {
+            is Tunnel.State.Up.Healthy -> t("connected")
+            is Tunnel.State.Up.HandshakeFailure -> t("handshake")
+            Tunnel.State.Starting -> t("connecting")
+            Tunnel.State.Stopping -> t("stopping")
+            Tunnel.State.Down -> t("disconnected")
         }
         statusText.text = vpnLabel
         statusText.setTextColor(
@@ -577,33 +642,36 @@ class MainActivity : Activity() {
         )
         val selectedName = s.configs.firstOrNull { it.id == s.selectedId }?.name
         val activeName = if (s.vpnState !is Tunnel.State.Down) s.activeName ?: selectedName else selectedName
-        val profileName = s.profiles.firstOrNull { it.id == s.profileId }?.name
-            ?: s.profiles.firstOrNull()?.name ?: "игра"
+        val profileLabel = s.profiles.firstOrNull { it.id == s.profileId }?.name
+            ?: s.profiles.firstOrNull()?.name ?: t("profile")
         statusDetail.text = buildString {
-            append("Сеть: ").append(networkLabel())
+            append(t("network")).append(": ").append(networkLabel())
             if (s.vpnState !is Tunnel.State.Down && activeName != null) {
-                append(" · туннель: ").append(activeName)
+                append(" · ").append(t("tunnel")).append(": ").append(activeName)
             }
             if (s.vpnState is Tunnel.State.Up.Healthy && activeName != null &&
                 !activeName.startsWith("WARP MASQUE")
             ) {
-                append(" · резерв MASQUE 443")
+                append(" · ").append(t("reserve"))
             }
             val live = s.livePing
             if (s.vpnState is Tunnel.State.Up.Healthy && live?.ok == true) {
                 val ms = live.avgMs ?: 0.0
                 val quality = when {
-                    ms <= 80.0 -> "низкий"
-                    ms <= 140.0 -> "средний"
-                    else -> "высокий"
+                    ms <= 80.0 -> t("q_low")
+                    ms <= 140.0 -> t("q_mid")
+                    else -> t("q_high")
                 }
-                append(" · пинг ").append("%.0f".format(ms)).append(" мс (").append(quality).append(")")
+                append(" · ").append(t("ping")).append(" ")
+                    .append("%.0f".format(ms)).append(" ").append(t("ms"))
+                    .append(" (").append(quality).append(")")
             }
         }
         connectHint.text = when {
-            s.vpnState !is Tunnel.State.Down -> "Игра: $profileName · ${activeName ?: "VPN"}"
-            activeName != null -> "Автоподстройка: $profileName · $activeName"
-            else -> "Сначала создайте WARP или импортируйте конфиг"
+            s.vpnState !is Tunnel.State.Down ->
+                t("hint_game", profileLabel, activeName ?: "VPN")
+            activeName != null -> t("hint_auto", profileLabel, activeName)
+            else -> t("hint_first")
         }
 
         // Конфиги: перестраиваем список только при изменении набора/выбора
@@ -615,54 +683,77 @@ class MainActivity : Activity() {
             configsBox.removeAllViews()
             if (s.configs.isEmpty()) {
                 configsBox.addView(TextView(this).apply {
-                    text = "Конфигов пока нет. Нажмите «WARP бесплатно» или «Импорт»."
+                    text = t("no_configs")
                     style(12f, COL_MUTED)
                     setLineSpacing(dp(2).toFloat(), 1f)
                     setPadding(dp(4), dp(4), dp(4), dp(8))
                 })
             } else {
                 s.configs.forEach { cfg ->
-                val selected = cfg.id == s.selectedId
-                val item = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    background = rounded(
-                        if (selected) COL_CARD_SEL else COL_CARD,
-                        if (selected) COL_ACCENT else COL_BORDER,
-                        16
-                    )
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(8) }
-                    setOnClickListener {
-                        if (!s.busy) Core.selectConfig(cfg.id)
+                    val selected = cfg.id == s.selectedId
+                    val item = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = rounded(
+                            if (selected) COL_CARD_SEL else COL_CARD,
+                            if (selected) COL_ACCENT else COL_BORDER,
+                            16
+                        )
+                        setPadding(dp(16), dp(12), dp(16), dp(12))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(8) }
+                        setOnClickListener {
+                            if (!s.busy) Core.selectConfig(cfg.id)
+                        }
+                        makeFocusable(this, 16)
                     }
-                }
-                item.addView(TextView(this).apply {
-                    text = (if (selected) "● " else "○ ") + cfg.name
-                    style(14f, if (selected) COL_ACCENT else COL_TEXT, true)
-                })
-                item.addView(TextView(this).apply {
-                    val src = when (cfg.source) {
-                        "warp-api" -> "WARP (сгенерирован)"
-                        "auto" -> "автоподбор"
-                        "import" -> "импорт"
-                        else -> cfg.source
+                    val topRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
                     }
-                    text = "${cfg.kind} · ${cfg.endpoint ?: "endpoint не указан"} · $src"
-                    style(11f, COL_MUTED)
-                    setPadding(0, dp(2), 0, 0)
-                })
-                configsBox.addView(item)
+                    topRow.addView(TextView(this).apply {
+                        text = (if (selected) "● " else "○ ") + cfg.name
+                        style(14f, if (selected) COL_ACCENT else COL_TEXT, true)
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    topRow.addView(TextView(this).apply {
+                        text = "✕"
+                        textSize = 15f
+                        gravity = Gravity.CENTER
+                        setTextColor(if (selected) COL_ACCENT else COL_MUTED)
+                        background = rounded(COL_SURFACE, COL_BORDER, 12)
+                        layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+                            .apply { marginStart = dp(8) }
+                        contentDescription = t("delete_cd")
+                        setOnClickListener {
+                            if (!Core.busy.value) confirmDeleteConfig(cfg) else toast(t("progress_working"))
+                        }
+                        makeFocusable(this, 12)
+                    })
+                    item.addView(topRow)
+                    item.addView(TextView(this).apply {
+                        val src = when (cfg.source) {
+                            "warp-api" -> t("source_warp")
+                            "auto" -> t("source_auto")
+                            "import" -> t("source_import")
+                            else -> cfg.source
+                        }
+                        text = "${cfg.kind} · ${cfg.endpoint ?: t("endpoints_none")} · $src"
+                        style(11f, COL_MUTED)
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    configsBox.addView(item)
                 }
             }
         }
 
+        // Сервисы
+        renderServices(s.services, s.vpnState is Tunnel.State.Up.Healthy && !s.busy)
+
         // Маршрутизация
         routingSummary.text = when (s.splitMode) {
-            SplitMode.ALL -> "Весь трафик · Telegram, YouTube, игры"
-            SplitMode.EXCLUDE -> "Исключено из VPN: ${s.splitPackages.size} прил."
-            SplitMode.INCLUDE -> "Только через VPN: ${s.splitPackages.size} прил."
+            SplitMode.ALL -> t("routing_all")
+            SplitMode.EXCLUDE -> t("excluded", s.splitPackages.size)
+            SplitMode.INCLUDE -> t("included", s.splitPackages.size)
         }
 
         // Профили
@@ -698,7 +789,7 @@ class MainActivity : Activity() {
             }
         }
         if (selectedProfile != null) {
-            targetsText.text = "Цели: " + selectedProfile.targets.joinToString(" · ")
+            targetsText.text = t("targets_prefix") + ": " + selectedProfile.targets.joinToString(" · ")
         }
 
         // Кнопка подключения
@@ -706,17 +797,17 @@ class MainActivity : Activity() {
         connectButton.isEnabled = !s.busy
         connectButton.alpha = if (s.busy) 0.6f else 1f
         if (isDown) {
-            connectButton.text = "ПОДКЛЮЧИТЬ VPN"
+            connectButton.text = t("connect")
             connectButton.background = accentFill(28)
             connectButton.setTextColor(Color.WHITE)
         } else {
-            connectButton.text = "ОТКЛЮЧИТЬ VPN"
+            connectButton.text = t("disconnect")
             connectButton.background = rounded(COL_ACCENT_SOFT, COL_ACCENT, 28)
             connectButton.setTextColor(COL_ACCENT)
         }
 
         busyText.visibility = if (s.busy || progressMessage.isNotBlank()) View.VISIBLE else View.GONE
-        busyText.text = progressMessage.ifBlank { if (s.busy) "Выполняется…" else "" }
+        busyText.text = progressMessage.ifBlank { if (s.busy) t("progress_working") else "" }
 
         if (s.lastResult !== lastResultShown) {
             lastResultShown = s.lastResult
@@ -743,18 +834,18 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         card.addView(TextView(this).apply {
-            text = "РЕЗУЛЬТАТ ПОДБОРА"
+            text = t("result_title")
             style(10f, COL_MUTED, true)
             letterSpacing = 0.16f
         })
         card.addView(TextView(this).apply {
-            text = "База: ${res.baseName}"
+            text = t("result_base") + ": ${res.baseName}"
             style(13.5f, COL_TEXT, true)
             setPadding(0, dp(4), 0, 0)
         })
         res.directPing?.let {
             card.addView(TextView(this).apply {
-                text = "Напрямую до ${it.target}: ${it.short()}"
+                text = t("result_direct", it.target, it.short())
                 style(12f, COL_MUTED)
                 setPadding(0, dp(4), 0, dp(2))
             })
@@ -762,18 +853,18 @@ class MainActivity : Activity() {
         val best = res.chosen
         card.addView(TextView(this).apply {
             text = when {
-                best != null -> "Лучший UDP-эндпоинт: ${best.endpoint} · ${best.rtt.short()}"
-                res.masquePlan != null -> "UDP WARP заблокирован — подобран путь MASQUE (TCP 443)."
-                else -> "Рабочих эндпоинтов не найдено, оставлен исходный конфиг."
+                best != null -> t("result_best_udp", best.endpoint, best.rtt.short())
+                res.masquePlan != null -> t("result_masque")
+                else -> t("result_none")
             }
             style(12f, if (best != null || res.masquePlan != null) COL_ACCENT else COL_WARN, true)
             setPadding(0, dp(6), 0, dp(4))
         })
         res.masquePlan?.let { plan ->
-            val rtt = plan.rttMs?.let { " · ${"%.1f".format(it)} мс" }.orEmpty()
-            val mode = if (plan.preferHttp3) "HTTP/3, запасной HTTP/2" else "HTTP/2 (TCP 443)"
+            val rtt = plan.rttMs?.let { " · ${"%.1f".format(it)} ${t("ms")}" }.orEmpty()
+            val mode = if (plan.preferHttp3) t("mode_h3") else t("mode_h2")
             card.addView(TextView(this).apply {
-                text = "MASQUE: $mode · ${plan.endpointH2}$rtt"
+                text = t("result_masque_mode", mode, plan.endpointH2, rtt)
                 style(11f, COL_MUTED)
                 setPadding(0, dp(2), 0, dp(2))
             })
@@ -817,7 +908,7 @@ class MainActivity : Activity() {
             val report = runCatching { WarpDiagnostics.run(Core.selectedConfig()) }
                 .getOrElse { "Ошибка диагностики: ${ConfigTools.formatError(it)}" }
             setProgress("")
-            showReportDialog("Диагностика WARP", report, copyable = true)
+            showReportDialog(t("menu_diag"), report, copyable = true)
         }
     }
 
@@ -963,15 +1054,65 @@ class MainActivity : Activity() {
 
     private fun deleteSelected() {
         val cfg = selectedConfigOrToast() ?: return
+        confirmDeleteConfig(cfg)
+    }
+
+    private fun confirmDeleteConfig(cfg: StoredConfig) {
         AlertDialog.Builder(this)
-            .setTitle("Удалить конфиг?")
+            .setTitle(t("delete_title"))
             .setMessage(cfg.name)
-            .setNegativeButton("Отмена", null)
-            .setPositiveButton("Удалить") { _, _ ->
+            .setNegativeButton(t("cancel"), null)
+            .setPositiveButton(t("delete")) { _, _ ->
                 Core.deleteConfig(cfg.id)
-                toast("Удалено")
+                toast(t("deleted"))
             }
             .show()
+    }
+
+    /** Строка сервиса: название слева, статус/пинг справа. */
+    private fun serviceRow(name: String, status: String, color: Int): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(5), 0, dp(5))
+            addView(TextView(this@MainActivity).apply {
+                text = name
+                style(13.5f, COL_TEXT, true)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = status
+                style(12.5f, color, true)
+            })
+        }
+
+    private fun renderServices(services: List<ServiceStatus>, active: Boolean) {
+        val key = active.toString() + "|" + services.joinToString(";") { "${it.id}:${it.ok}:${it.pingMs}" }
+        if (servicesKey == key) return
+        servicesKey = key
+        servicesBox.removeAllViews()
+        if (!active) {
+            servicesHint.text = t("services_hint")
+            servicesBox.addView(TextView(this).apply {
+                text = t("services_off")
+                style(11.5f, COL_MUTED)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, 0, 0, dp(4))
+            })
+            services.forEach { svc ->
+                servicesBox.addView(serviceRow(svc.name, "—", COL_MUTED))
+            }
+        } else {
+            servicesHint.text = t("services_hint")
+            services.forEach { svc ->
+                val (label, color) = when {
+                    svc.ok == true ->
+                        ("${"%.0f".format(svc.pingMs ?: 0.0)} ${t("ms")} · ${t("available")}") to COL_OK
+                    svc.ok == false -> t("unavailable") to COL_WARN
+                    else -> t("checking") to COL_MUTED
+                }
+                servicesBox.addView(serviceRow(svc.name, label, color))
+            }
+        }
     }
 
     private fun editProfileTargets() {
@@ -1029,7 +1170,7 @@ class MainActivity : Activity() {
                     append("Замер выполнен напрямую, без VPN. Подключите VPN и повторите замер, чтобы оценить путь через туннель.")
                 }
             }
-            showReportDialog("Результаты замера", msg, copyable = true)
+            showReportDialog(t("menu_ping"), msg, copyable = true)
         }
     }
 
@@ -1245,12 +1386,12 @@ class MainActivity : Activity() {
             letterSpacing = 0.18f
         })
         root.addView(TextView(this).apply {
-            text = "Маршрутизация"
+            text = t("route_title")
             style(19f, COL_TEXT, true)
             setPadding(0, dp(4), 0, dp(6))
         })
         root.addView(TextView(this).apply {
-            text = "Весь трафик идёт через VPN: Telegram, YouTube, браузер и игры. Раздельный туннель исключает выбранные приложения из VPN или пускает через VPN только нужные."
+            text = t("route_desc")
             style(11.5f, COL_MUTED)
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(0, 0, 0, dp(10))
@@ -1267,21 +1408,21 @@ class MainActivity : Activity() {
         val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rbAll = RadioButton(this).apply {
             id = View.generateViewId()
-            text = "Весь трафик (универсальный)"
+            text = t("route_all")
             textSize = 14f
             setTextColor(COL_TEXT)
             setPadding(0, dp(4), 0, dp(4))
         }
         val rbExclude = RadioButton(this).apply {
             id = View.generateViewId()
-            text = "Исключить выбранные приложения"
+            text = t("route_exclude")
             textSize = 14f
             setTextColor(COL_TEXT)
             setPadding(0, dp(4), 0, dp(4))
         }
         val rbInclude = RadioButton(this).apply {
             id = View.generateViewId()
-            text = "Только выбранные приложения"
+            text = t("route_include")
             textSize = 14f
             setTextColor(COL_TEXT)
             setPadding(0, dp(4), 0, dp(4))
@@ -1308,7 +1449,7 @@ class MainActivity : Activity() {
             visibility = if (initialMode == SplitMode.ALL) View.GONE else View.VISIBLE
         }
         fun updateSelectedInfo() {
-            selectedInfo.text = "Выбрано: ${selected.size}"
+            selectedInfo.text = t("selected_count", selected.size)
         }
         updateSelectedInfo()
         body.addView(selectedInfo)
@@ -1321,7 +1462,7 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(6) }
         }
         val search = EditText(this).apply {
-            hint = "Поиск приложения…"
+            hint = t("search_hint")
             textSize = 13.5f
             setTextColor(COL_TEXT)
             setHintTextColor(COL_MUTED)
@@ -1346,8 +1487,8 @@ class MainActivity : Activity() {
                 it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
             }
         }
-        val btnSelectAll = smallChip("Выбрать все")
-        val btnClear = smallChip("Снять")
+        val btnSelectAll = smallChip(t("select_all"))
+        val btnClear = smallChip(t("clear"))
         bulkRow.addView(btnSelectAll.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
@@ -1366,7 +1507,7 @@ class MainActivity : Activity() {
         body.addView(bulkRow)
 
         val allHint = TextView(this).apply {
-            text = "При режиме «Весь трафик» через VPN идут все приложения — выбирать ничего не нужно."
+            text = t("all_hint")
             style(11.5f, COL_MUTED)
             setPadding(0, dp(8), 0, dp(4))
             visibility = if (initialMode == SplitMode.ALL) View.VISIBLE else View.GONE
@@ -1379,7 +1520,7 @@ class MainActivity : Activity() {
         }
         body.addView(appsBox)
         val loading = TextView(this).apply {
-            text = "Загрузка приложений…"
+            text = t("apps_loading")
             style(12f, COL_MUTED)
             setPadding(0, dp(8), 0, dp(8))
         }
@@ -1427,7 +1568,7 @@ class MainActivity : Activity() {
             checkRefresh.clear()
             if (apps.isEmpty()) {
                 appsBox.addView(TextView(this@MainActivity).apply {
-                    text = "Установленные приложения не найдены"
+                    text = t("apps_none")
                     style(12f, COL_MUTED)
                     setPadding(0, dp(8), 0, dp(8))
                 })
@@ -1448,7 +1589,7 @@ class MainActivity : Activity() {
                         alpha = if (app.isSystem) 0.85f else 1f
                     }
                     val cb = CheckBox(this@MainActivity).apply {
-                        text = if (app.isSystem) "${app.label} · системное" else app.label
+                        text = app.label + if (app.isSystem) t("system_suffix") else ""
                         textSize = 13.5f
                         setTextColor(COL_TEXT)
                         isChecked = app.packageName in selected
@@ -1480,10 +1621,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14), 0, 0)
         }
-        row.addView(rowify(secondaryButton("Отмена")).apply {
+        row.addView(rowify(secondaryButton(t("cancel"))).apply {
             setOnClickListener { dialog.dismiss() }
         })
-        row.addView(rowify(accentGhostButton("Сохранить")).apply {
+        row.addView(rowify(accentGhostButton(t("save"))).apply {
             setOnClickListener {
                 val mode = when (group.checkedRadioButtonId) {
                     rbExclude.id -> SplitMode.EXCLUDE
@@ -1491,24 +1632,24 @@ class MainActivity : Activity() {
                     else -> SplitMode.ALL
                 }
                 if (mode != SplitMode.ALL && selected.isEmpty()) {
-                    toast("Выберите хотя бы одно приложение")
+                    toast(t("route_choose"))
                     return@setOnClickListener
                 }
                 Core.saveSplitTunnel(mode, selected.toSet())
                 dialog.dismiss()
                 if (Core.isVpnUp()) {
-                    toast("Маршрутизация сохранена · переподключаю VPN…")
+                    toast(t("routing_saved_reconnect"))
                     uiScope.launch {
-                        setProgress("Применение маршрутизации…")
+                        setProgress(t("routing_applying"))
                         val res = Core.reapplySplitAndReconnect { msg ->
                             runOnUiThread { setProgress(msg) }
                         }
                         setProgress("")
-                        res.onSuccess { toast("Маршрутизация применена") }
-                        res.onFailure { toast(it.message ?: "Не удалось переподключиться") }
+                        res.onSuccess { toast(t("routing_applied")) }
+                        res.onFailure { toast(it.message ?: "Ошибка VPN") }
                     }
                 } else {
-                    toast("Маршрутизация сохранена")
+                    toast(t("routing_saved"))
                 }
             }
         })
@@ -1529,6 +1670,7 @@ class MainActivity : Activity() {
         gravity = Gravity.CENTER
         background = rounded(COL_BG, COL_BORDER, 12)
         setPadding(dp(8), dp(8), dp(8), dp(8))
+        makeFocusable(this, 12)
     }
 
     private fun showReportDialog(title: String, message: String, copyable: Boolean) {
@@ -1574,16 +1716,16 @@ class MainActivity : Activity() {
             setPadding(0, dp(14), 0, 0)
         }
         if (copyable) {
-            row.addView(rowify(secondaryButton("Копировать")).apply {
+            row.addView(rowify(secondaryButton(t("copy"))).apply {
                 setOnClickListener {
                     val cm = getSystemService(ClipboardManager::class.java)
                     cm?.setPrimaryClip(ClipData.newPlainText(title, message))
-                    toast("Скопировано")
+                    toast(t("copied"))
                     dialog.dismiss()
                 }
             })
         }
-        row.addView(rowify(accentGhostButton("OK")).apply {
+        row.addView(rowify(accentGhostButton(t("close"))).apply {
             setOnClickListener { dialog.dismiss() }
         })
         root.addView(row)

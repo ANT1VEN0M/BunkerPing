@@ -20,6 +20,24 @@ enum class SplitMode(val key: String, val title: String) {
     }
 }
 
+data class ServiceStatus(
+    val id: String,
+    val name: String,
+    val host: String,
+    val port: Int = 443,
+    /** true — доступен, false — нет ответа, null — ещё не проверялось/туннель не активен. */
+    val ok: Boolean? = null,
+    val pingMs: Double? = null,
+    val error: String? = null,
+)
+
+val DEFAULT_MONITORED_SERVICES = listOf(
+    ServiceStatus("telegram", "Telegram", "api.telegram.org"),
+    ServiceStatus("instagram", "Instagram", "www.instagram.com"),
+    ServiceStatus("youtube", "YouTube", "www.youtube.com"),
+    ServiceStatus("gemini", "Gemini", "gemini.google.com"),
+)
+
 data class GameProfile(
     val id: String,
     val name: String,

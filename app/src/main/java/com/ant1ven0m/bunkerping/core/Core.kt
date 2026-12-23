@@ -9,6 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -68,6 +71,13 @@ object Core {
     /** Живой пинг до цели выбранного игрового профиля через активный VPN. */
     private val _livePing = MutableStateFlow<PingResult?>(null)
     val livePing: StateFlow<PingResult?> = _livePing.asStateFlow()
+
+    /** Доступность ключевых сервисов через текущий туннель и их TCP-пинг. */
+    private val _serviceStatuses = MutableStateFlow(DEFAULT_MONITORED_SERVICES)
+    val serviceStatuses: StateFlow<List<ServiceStatus>> = _serviceStatuses.asStateFlow()
+
+    @Volatile
+    private var serviceProbeRequested = false
 
     data class CoreNotice(val id: Long, val message: String)
 
@@ -262,6 +272,57 @@ object Core {
                 }
             }
         }
+        // Мониторинг ключевых сервисов (Telegram, Instagram, YouTube, Gemini):
+        // TCP-проверка идёт через активный туннель, чтобы показать реальную
+        // доступность и пинг именно с текущим конфигом.
+        scope.launch {
+            var lastRun = 0L
+            while (true) {
+                val healthy = _vpnState.value is Tunnel.State.Up.Healthy && !_busy.value
+                if (!healthy) {
+                    serviceProbeRequested = false
+                    if (_serviceStatuses.value.any { it.ok != null }) {
+                        _serviceStatuses.value = DEFAULT_MONITORED_SERVICES
+                    }
+                    delay(1_500)
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                if (serviceProbeRequested || now - lastRun >= 8_000L) {
+                    serviceProbeRequested = false
+                    lastRun = now
+                    val results = probeServices()
+                    if (_vpnState.value is Tunnel.State.Up.Healthy) {
+                        _serviceStatuses.value = results
+                    }
+                }
+                delay(1_000)
+            }
+        }
+    }
+
+    /** Запросить внеочередную проверку сервисов через активный туннель. */
+    fun requestServiceRefresh() {
+        serviceProbeRequested = true
+    }
+
+    private suspend fun probeServices(): List<ServiceStatus> = coroutineScope {
+        DEFAULT_MONITORED_SERVICES.map { svc ->
+            async {
+                val r = withTimeoutOrNull(2_600) {
+                    NetworkTester.testTcpHost(svc.host, svc.port, 1)
+                }
+                if (r != null && r.ok) {
+                    svc.copy(ok = true, pingMs = r.avgMs, error = null)
+                } else {
+                    svc.copy(
+                        ok = false,
+                        pingMs = null,
+                        error = r?.error ?: "таймаут",
+                    )
+                }
+            }
+        }.awaitAll()
     }
 
     private fun postNotice(message: String) {
