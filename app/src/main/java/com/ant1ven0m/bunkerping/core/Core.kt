@@ -69,6 +69,12 @@ object Core {
     @Volatile
     private var autoHandlingNetwork = false
 
+    /** Пользователь хочет, чтобы туннель был поднят; нужно для авто-восстановления. */
+    @Volatile
+    private var desiredConnected = false
+
+    private var reconnectAttempts = 0
+
     @Volatile
     private var activeModel: TunnelModel? = null
 
@@ -163,6 +169,46 @@ object Core {
                 }
             }
         }
+        // Авто-восстановление: если туннель неожиданно упал, переподбираем маршрут
+        // и переподключаемся (до 3 попыток), не трогая ручное отключение.
+        scope.launch {
+            var unhealthySince = 0L
+            while (true) {
+                delay(1500)
+                val st = _vpnState.value
+                if (st is Tunnel.State.Up.Healthy) {
+                    unhealthySince = 0L
+                    reconnectAttempts = 0
+                    continue
+                }
+                val unhealthy = (st is Tunnel.State.Down || st is Tunnel.State.Up.HandshakeFailure)
+                if (!desiredConnected || !unhealthy || _busy.value || autoHandlingNetwork) {
+                    unhealthySince = 0L
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                if (unhealthySince == 0L) {
+                    unhealthySince = now
+                    continue
+                }
+                if (now - unhealthySince < 4500) continue
+                if (reconnectAttempts >= 3) {
+                    if (reconnectAttempts == 3) {
+                        reconnectAttempts = 4
+                        postNotice("Туннель потерян. Автовосстановление не удалось — проверьте сеть")
+                    }
+                    continue
+                }
+                reconnectAttempts++
+                unhealthySince = 0L
+                autoHandlingNetwork = true
+                try {
+                    recoverTunnel()
+                } finally {
+                    autoHandlingNetwork = false
+                }
+            }
+        }
         // Живой игровой пинг: обновляется только при здоровом туннеле.
         scope.launch {
             while (true) {
@@ -194,7 +240,7 @@ object Core {
         val cfg = selectedConfig() ?: return
         if (isVpnUp()) {
             postNotice("Сеть изменилась — переподключаюсь под ${profile.name}…")
-            disconnect()
+            doDisconnect()
             if (isWarpConfig(cfg)) {
                 val tuned = optimize(cfg, profile) {}.getOrNull()?.chosenStored
                 val target = tuned ?: selectedConfig() ?: cfg
@@ -222,9 +268,42 @@ object Core {
 
     /** Быстрый TCP-замер цели игры через текущий туннель (приложение не protected). */
     private suspend fun measureGamePing(): PingResult? {
-        val target = selectedProfile().targets.firstOrNull() ?: return null
-        val (host, port) = NetworkTester.parseTarget(target)
-        return withTimeoutOrNull(2_200) { NetworkTester.testTcpHost(host, port, 1) }
+        val targets = selectedProfile().targets
+        var last: PingResult? = null
+        for (target in targets.take(2)) {
+            val (host, port) = NetworkTester.parseTarget(target)
+            val r = withTimeoutOrNull(2_200) { NetworkTester.testTcpHost(host, port, 1) }
+            if (r != null) {
+                last = r
+                if (r.ok) return r
+            }
+        }
+        return last
+    }
+
+    /** Поднимает упавший туннель: переподбор под игру + подключение. */
+    private suspend fun recoverTunnel() {
+        val profile = selectedProfile()
+        val cfg = selectedConfig()
+        if (cfg == null) {
+            desiredConnected = false
+            return
+        }
+        postNotice("Туннель потерян — восстанавливаю (${profile.name}, попытка $reconnectAttempts/3)…")
+        doDisconnect()
+        if (isWarpConfig(cfg)) {
+            val tuned = runCatching { optimize(cfg, profile) {} }.getOrNull()?.getOrNull()?.chosenStored
+            val target = tuned ?: selectedConfig() ?: cfg
+            connect(target) {}
+        } else {
+            connect(cfg) {}
+        }
+        if (isVpnUp()) {
+            reconnectAttempts = 0
+            postNotice("Туннель восстановлен · ${profile.name}")
+        } else if (reconnectAttempts < 3) {
+            postNotice("Восстановление не удалось, пробую ещё раз…")
+        }
     }
 
     fun selectedConfig(): StoredConfig? =
@@ -358,7 +437,7 @@ object Core {
         try {
             val parsed = ConfigTools.parse(config.raw)
             val isWarp = parsed.host != null && WarpProbe.isWarpHost(parsed.host)
-            if (isWarp) {
+            val result = if (isWarp) {
                 connectWarp(config, parsed, onProgress)
             } else {
                 onProgress("Подключение: ${config.name}…")
@@ -366,6 +445,11 @@ object Core {
                 if (started.isSuccess) selectConfig(config.id)
                 started
             }
+            if (result.isSuccess) {
+                desiredConnected = true
+                reconnectAttempts = 0
+            }
+            result
         } catch (e: Exception) {
             Result.failure(IllegalStateException(ConfigTools.formatError(e)))
         } finally {
@@ -635,7 +719,12 @@ object Core {
                     backend.stopAllActiveTunnels()
                 }
                 runCatching { MasqueController.stopAndWait() }
-                connectMasque(onProgress)
+                val res = connectMasque(onProgress)
+                if (res.isSuccess) {
+                    desiredConnected = true
+                    reconnectAttempts = 0
+                }
+                res
             } catch (e: Exception) {
                 Result.failure(IllegalStateException(ConfigTools.formatError(e)))
             } finally {
@@ -650,7 +739,13 @@ object Core {
         store.saveConfigs(_configs.value)
     }
 
-    suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun disconnect(): Result<Unit> {
+        desiredConnected = false
+        reconnectAttempts = 0
+        return doDisconnect()
+    }
+
+    private suspend fun doDisconnect(): Result<Unit> = withContext(Dispatchers.IO) {
         _busy.value = true
         try {
             if (MasqueRuntime.phase.value != MasquePhase.IDLE || masqueOwned) {
