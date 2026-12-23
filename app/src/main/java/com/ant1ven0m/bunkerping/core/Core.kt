@@ -224,7 +224,13 @@ object Core {
         withContext(Dispatchers.Default) {
             _busy.value = true
             try {
-                val res = Optimizer.optimize(base, profile, onProgress)
+                val res = Optimizer.optimize(
+                    base = base,
+                    profile = profile,
+                    account = store.loadMasqueAccount(),
+                    onProgress = onProgress,
+                )
+                res.masquePlan?.let { store.saveMasquePlan(it) }
                 val chosen = res.chosenStored
                 if (chosen != null) {
                     // Заменяем прошлый авто-вариант этого же конфига, чтобы не копить дубли.
@@ -388,7 +394,7 @@ object Core {
         for ((index, attempt) in finalAttempts.withIndex()) {
             val endpoint = attempt.endpoint
             onProgress("WARP ${index + 1}/${finalAttempts.size}: ${attempt.variant.label} $endpoint…")
-            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(attempt.variant.raw, endpoint), 15)
+            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(attempt.variant.raw, endpoint), 10)
             val start = startTunnel(config, raw)
             if (start.isFailure) {
                 val msg = start.exceptionOrNull()?.message ?: "ошибка запуска"
@@ -451,7 +457,8 @@ object Core {
             }
             store.saveMasqueAccount(account)
         }
-        val result = MasqueController.connect(account, onProgress)
+        val plan = runCatching { store.loadMasquePlan() }.getOrNull()
+        val result = MasqueController.connect(account, plan, onProgress)
         return result.fold(
             onSuccess = { route ->
                 masqueOwned = true

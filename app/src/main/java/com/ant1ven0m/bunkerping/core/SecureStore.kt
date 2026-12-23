@@ -141,6 +141,19 @@ class SecureStore(context: Context) {
         }
     }
 
+    fun loadMasquePlan(): MasquePlan? {
+        val text = prefs.getString(KEY_MASQUE_PLAN, null)?.let { decrypt(it) } ?: return null
+        return runCatching { MasquePlan.fromJson(text) }.getOrNull()
+    }
+
+    fun saveMasquePlan(plan: MasquePlan?) {
+        if (plan == null) {
+            prefs.edit().remove(KEY_MASQUE_PLAN).apply()
+        } else {
+            prefs.edit().putString(KEY_MASQUE_PLAN, encrypt(plan.toJson())).apply()
+        }
+    }
+
     fun loadSelectedConfigId(): String? = prefs.getString(KEY_SELECTED, null)
     fun saveSelectedConfigId(id: String?) {
         prefs.edit().apply {
@@ -162,5 +175,6 @@ class SecureStore(context: Context) {
         private const val KEY_SELECTED = "selected_config_v1"
         private const val KEY_PROFILE = "selected_profile_v1"
         private const val KEY_MASQUE = "masque_account_v1"
+        private const val KEY_MASQUE_PLAN = "masque_plan_v1"
     }
 }

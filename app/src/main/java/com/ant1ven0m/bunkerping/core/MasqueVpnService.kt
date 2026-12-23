@@ -35,12 +35,13 @@ class MasqueVpnService : VpnService() {
                 val routeName = intent.getStringExtra(EXTRA_ROUTE)
                 val route = runCatching { MasqueRoute.valueOf(routeName ?: "") }.getOrNull()
                 val account = runCatching { Core.store.loadMasqueAccount() }.getOrNull()
+                val endpoint = intent.getStringExtra(EXTRA_ENDPOINT)
                 if (route == null) {
                     MasqueRuntime.failed(null, "неизвестный маршрут MASQUE")
                 } else if (account == null) {
                     MasqueRuntime.failed(route, "нет данных MASQUE-аккаунта")
                 } else {
-                    startRoute(route, account)
+                    startRoute(route, account, endpoint)
                 }
             }
             else -> {
@@ -53,7 +54,7 @@ class MasqueVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun startRoute(route: MasqueRoute, account: MasqueAccount) {
+    private fun startRoute(route: MasqueRoute, account: MasqueAccount, endpointOverride: String?) {
         teardown()
         val established = try {
             val builder = Builder()
@@ -107,9 +108,12 @@ class MasqueVpnService : VpnService() {
             return
         }
         val endpoint = when {
+            !endpointOverride.isNullOrBlank() -> endpointOverride
+            // Официальный HTTP/2-эндпоинт WARP; endpoint из регистрации предназначен для HTTP/3.
+            route.http2 -> "${Optimizer.DEFAULT_MASQUE_H2}:443"
             account.endpointV4.isNotBlank() -> "${account.endpointV4}:443"
             account.endpointV6.isNotBlank() -> "[${account.endpointV6}]:443"
-            else -> "162.159.198.2:443"
+            else -> "${Optimizer.DEFAULT_MASQUE_H2}:443"
         }
         try {
             core.start(
@@ -191,6 +195,7 @@ class MasqueVpnService : VpnService() {
         const val ACTION_START = "com.ant1ven0m.bunkerping.action.MASQUE_START"
         const val ACTION_STOP = "com.ant1ven0m.bunkerping.action.MASQUE_STOP"
         const val EXTRA_ROUTE = "route"
+        const val EXTRA_ENDPOINT = "endpoint"
         const val NOTIFICATION_ID = 1003
         const val MTU = 1280
     }

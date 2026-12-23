@@ -44,6 +44,10 @@ object NetworkTester {
             }
         }
 
+    /** Чистый TCP-замер без ICMP-fallback: нужен для выбора TCP-эндпоинта MASQUE. */
+    suspend fun testTcpHost(host: String, port: Int, attempts: Int = 3): PingResult =
+        withContext(Dispatchers.IO) { testTcp(host, port, attempts) }
+
     suspend fun testEdge(host: String, port: Int = 443, attempts: Int = 2): PingResult =
         withContext(Dispatchers.IO) {
             val icmp = testIcmp(host, attempts)

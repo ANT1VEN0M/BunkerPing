@@ -11,6 +11,7 @@ object Optimizer {
     suspend fun optimize(
         base: StoredConfig,
         profile: GameProfile,
+        account: MasqueAccount? = null,
         onProgress: (String) -> Unit = {},
     ): OptimizationResult = withContext(Dispatchers.Default) {
         val parsed = ConfigTools.parse(base.raw)
@@ -29,7 +30,7 @@ object Optimizer {
             val port = parsed.port ?: 51820
             val rtt = if (host.isNotBlank()) NetworkTester.testHost(host, port, 3)
             else PingResult(parsed.endpoint ?: "—", host, port, null, null, null, null, 100, "—", "Endpoint не указан")
-            val raw = ConfigTools.withKeepalive(base.raw, 15)
+            val raw = ConfigTools.withKeepalive(base.raw, 10)
             candidates.add(
                 CandidateResult(
                     endpoint = parsed.endpoint ?: "—",
@@ -85,7 +86,7 @@ object Optimizer {
             val working = outcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
             working.take(4).forEach { o ->
                 val endpoint = o.endpoint
-                val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, endpoint), 15)
+                val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, endpoint), 10)
                 val rtt = PingResult(
                     target = endpoint,
                     host = o.host,
@@ -122,11 +123,24 @@ object Optimizer {
                             lossPct = 100, method = method,
                             error = failed?.error ?: "нет ответа",
                         ),
-                        rawConfig = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, ep), 15),
+                        rawConfig = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, ep), 10),
                         name = "${base.name} · auto",
                     )
                 )
             }
+        }
+
+        // Даже если UDP WARP заблокирован, подбор должен выбрать лучший путь MASQUE
+        // для игры: измеряем TCP 443 до эндпоинтов и запоминаем предпочтение HTTP/3,
+        // когда UDP в сети работает.
+        val masquePlan = if (isWarp) {
+            buildMasquePlan(
+                account = account,
+                preferHttp3 = candidates.any { it.rtt.ok },
+                onProgress = onProgress,
+            )
+        } else {
+            null
         }
 
         val sorted = candidates.sortedWith(
@@ -150,8 +164,37 @@ object Optimizer {
             candidates = sorted,
             chosen = chosen,
             chosenStored = chosenStored,
+            masquePlan = masquePlan,
+        )
+    }
+
+    /** Эндпоинты, которые стоит проверить для HTTP/2 (TCP 443). */
+    internal fun masqueH2Candidates(account: MasqueAccount?): List<String> = buildList {
+        add(DEFAULT_MASQUE_H2)
+        account?.endpointV4?.trim()?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotBlank() }?.let(::add)
+    }.distinct()
+
+    private suspend fun buildMasquePlan(
+        account: MasqueAccount?,
+        preferHttp3: Boolean,
+        onProgress: (String) -> Unit,
+    ): MasquePlan {
+        val hosts = masqueH2Candidates(account)
+        onProgress("Автоподбор MASQUE (TCP 443): ${hosts.joinToString(", ")}…")
+        val measured = hosts.map { host ->
+            host to NetworkTester.testTcpHost(host, 443, 3)
+        }
+        val best = measured
+            .filter { it.second.ok }
+            .minByOrNull { it.second.avgMs ?: Double.MAX_VALUE }
+        return MasquePlan(
+            endpointH2 = best?.first ?: DEFAULT_MASQUE_H2,
+            rttMs = best?.second?.avgMs,
+            preferHttp3 = preferHttp3,
         )
     }
 
     fun isWarpEdge(host: String): Boolean = WarpProbe.isWarpHost(host)
+
+    const val DEFAULT_MASQUE_H2 = "162.159.198.2"
 }

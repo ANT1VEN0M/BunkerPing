@@ -562,11 +562,23 @@ class MainActivity : Activity() {
         }
         val best = res.chosen
         card.addView(TextView(this).apply {
-            text = if (best != null) "Лучший эндпоинт: ${best.endpoint} · ${best.rtt.short()}"
-            else "Рабочих эндпоинтов не найдено, оставлен исходный конфиг."
-            style(12f, if (best != null) COL_ACCENT else COL_WARN, true)
+            text = when {
+                best != null -> "Лучший UDP-эндпоинт: ${best.endpoint} · ${best.rtt.short()}"
+                res.masquePlan != null -> "UDP WARP заблокирован — подобран путь MASQUE (TCP 443)."
+                else -> "Рабочих эндпоинтов не найдено, оставлен исходный конфиг."
+            }
+            style(12f, if (best != null || res.masquePlan != null) COL_ACCENT else COL_WARN, true)
             setPadding(0, dp(6), 0, dp(4))
         })
+        res.masquePlan?.let { plan ->
+            val rtt = plan.rttMs?.let { " · ${"%.1f".format(it)} мс" }.orEmpty()
+            val mode = if (plan.preferHttp3) "HTTP/3, запасной HTTP/2" else "HTTP/2 (TCP 443)"
+            card.addView(TextView(this).apply {
+                text = "MASQUE: $mode · ${plan.endpointH2}$rtt"
+                style(11f, COL_MUTED)
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
         res.candidates.take(6).forEachIndexed { i, c ->
             card.addView(TextView(this).apply {
                 text = "${i + 1}. ${c.endpoint} — ${c.rtt.short()}"
@@ -812,7 +824,11 @@ class MainActivity : Activity() {
                     appendLine("  ${r.short()} [${r.method}]")
                 }
                 appendLine()
-                append("Это замер маршрута до целей, а не гарантированный игровой пинг внутри туннеля.")
+                if (Core.isVpnUp()) {
+                    append("Замер выполнен через активный VPN. Это оценка маршрута до указанных целей, а не гарантированный игровой пинг.")
+                } else {
+                    append("Замер выполнен напрямую, без VPN. Подключите VPN и повторите замер, чтобы оценить путь через туннель.")
+                }
             }
             AlertDialog.Builder(this@MainActivity)
                 .setTitle("Результаты замера")
@@ -840,7 +856,13 @@ class MainActivity : Activity() {
                     .show()
             }
             res.onSuccess {
-                toast(if (it.chosen != null) "Создан оптимизированный конфиг" else "Рабочих эндпоинтов не найдено")
+                toast(
+                    when {
+                        it.chosen != null -> "Создан оптимизированный конфиг"
+                        it.masquePlan != null -> "UDP WARP недоступен: подобран путь MASQUE"
+                        else -> "Рабочих эндпоинтов не найдено"
+                    }
+                )
             }
         }
     }

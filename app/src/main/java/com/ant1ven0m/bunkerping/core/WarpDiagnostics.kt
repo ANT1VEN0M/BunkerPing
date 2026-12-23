@@ -29,10 +29,17 @@ object WarpDiagnostics {
         lines.add("HTTPS API WARP:")
         API_HOSTS.forEach { host -> lines.add("  $host: ${checkHttps(host)}") }
 
-        lines.add("TCP/TLS для MASQUE (162.159.198.2:443, SNI yandex.ru):")
-        lines.add("  ${checkMasqueTls()}")
+        lines.add("TCP/TLS для MASQUE (443, SNI yandex.ru):")
+        listOf("162.159.198.2", "162.159.198.1").forEach { host ->
+            lines.add("  $host: ${checkMasqueTls(host)}")
+        }
         val hasMasque = runCatching { Core.store.loadMasqueAccount() }.getOrNull() != null
         lines.add("MASQUE-аккаунт: ${if (hasMasque) "сохранён" else "нет (создастся при подключении)"}")
+        runCatching { Core.store.loadMasquePlan() }.getOrNull()?.let { plan ->
+            val rtt = plan.rttMs?.let { " · ${"%.1f".format(it)} мс" }.orEmpty()
+            val mode = if (plan.preferHttp3) "HTTP/3 → HTTP/2" else "HTTP/2"
+            lines.add("MASQUE-план: $mode · ${plan.endpointH2}$rtt")
+        }
 
         val cfg = selected
         if (cfg == null) {
@@ -102,22 +109,24 @@ object WarpDiagnostics {
      * Проверяет TCP + TLS до MASQUE-эндпоинта Cloudflare с маскировочным SNI.
      * Если этот путь проходит, MASQUE сможет подключиться даже при полной блокировке UDP.
      */
-    private fun checkMasqueTls(): String {
+    private fun checkMasqueTls(host: String): String {
         var socket: SSLSocket? = null
+        val started = System.nanoTime()
         return try {
             val raw = SSLSocketFactory.getDefault().createSocket()
             socket = (raw as SSLSocket).apply {
-                connect(InetSocketAddress("162.159.198.2", 443), 4_000)
+                connect(InetSocketAddress(host, 443), 4_000)
                 soTimeout = 4_000
                 sslParameters = sslParameters.apply {
                     serverNames = listOf(SNIHostName("yandex.ru"))
                 }
             }
             socket.startHandshake()
-            "OK, ${socket.session.protocol}"
+            val ms = (System.nanoTime() - started) / 1_000_000.0
+            "OK, ${socket.session.protocol}, ${"%.1f".format(ms)} мс"
         } catch (e: Exception) {
             when (e) {
-                is UnknownHostException -> "DNS не нашёл 162.159.198.2"
+                is UnknownHostException -> "DNS не нашёл $host"
                 is SocketTimeoutException -> "таймаут соединения"
                 is SSLException -> "ошибка TLS (${e.javaClass.simpleName})"
                 is ConnectException -> "соединение отклонено"

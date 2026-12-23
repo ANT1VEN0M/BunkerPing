@@ -42,10 +42,37 @@ data class CandidateResult(
     val name: String,
 )
 
+/**
+ * Выбранный при автоподборе план MASQUE для игры: самый быстрый TCP-эндпоинт
+ * для HTTP/2 и признак, что UDP 443 доступен и стоит сначала пробовать HTTP/3.
+ */
+data class MasquePlan(
+    val endpointH2: String = "162.159.198.2",
+    val rttMs: Double? = null,
+    val preferHttp3: Boolean = false,
+) {
+    fun toJson(): String = org.json.JSONObject()
+        .put("endpointH2", endpointH2)
+        .apply { rttMs?.let { put("rttMs", it) } }
+        .put("preferHttp3", preferHttp3)
+        .toString()
+
+    companion object {
+        fun fromJson(json: String): MasquePlan = org.json.JSONObject(json).run {
+            MasquePlan(
+                endpointH2 = optString("endpointH2").ifBlank { "162.159.198.2" },
+                rttMs = if (has("rttMs")) optDouble("rttMs").takeIf { !it.isNaN() } else null,
+                preferHttp3 = optBoolean("preferHttp3", false),
+            )
+        }
+    }
+}
+
 data class OptimizationResult(
     val baseName: String,
     val directPing: PingResult?,
     val candidates: List<CandidateResult>,
     val chosen: CandidateResult?,
     val chosenStored: StoredConfig?,
+    val masquePlan: MasquePlan? = null,
 )
