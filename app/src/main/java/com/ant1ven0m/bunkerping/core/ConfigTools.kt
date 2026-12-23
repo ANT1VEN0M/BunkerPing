@@ -1,6 +1,7 @@
 package com.ant1ven0m.bunkerping.core
 
 import com.wgtunnel.parser.AmneziaConfigNormalizer
+import com.wgtunnel.parser.AmneziaPresets
 import com.wgtunnel.parser.Config
 
 data class ParsedConfigInfo(
@@ -17,6 +18,7 @@ object ConfigTools {
     private val endpointRegex = Regex("(?im)^(\\s*Endpoint\\s*=\\s*).*$")
     private val keepaliveRegex = Regex("(?im)^(\\s*PersistentKeepalive\\s*=\\s*).*$")
     private val mtuRegex = Regex("(?im)^(\\s*MTU\\s*=\\s*).*$")
+    private val awgManagedKeys = setOf("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4")
 
     fun parse(raw: String): ParsedConfigInfo {
         val parsed = Config.parseQuickString(raw.trim())
@@ -73,6 +75,55 @@ object ConfigTools {
         } else {
             e to "51820"
         }
+    }
+
+    fun isAmneziaRaw(raw: String): Boolean = runCatching {
+        val iface = Config.parseQuickString(raw.trim()).`interface`
+        iface.i1 != null || iface.i2 != null || iface.i3 != null ||
+            iface.i4 != null || iface.i5 != null || iface.jC != null
+    }.getOrDefault(false)
+
+    /**
+     * Добавляет к обычному WARP/WireGuard-конфигу параметры AmneziaWG 2.0:
+     * QUIC-имитацию I1 и junk-пакеты. Сервер Cloudflare WARP принимает такие
+     * пакеты, а DPI в мобильных сетях часто пропускает их как QUIC.
+     */
+    fun withAmneziaObfuscation(raw: String): String {
+        val clean = raw.trim().replace("\r\n", "\n").replace("\r", "\n")
+        if (isAmneziaRaw(clean) && runCatching {
+                Config.parseQuickString(clean).`interface`.i1?.isNotBlank() == true
+            }.getOrDefault(false)
+        ) return clean
+        val lines = clean.lines().toMutableList()
+        val initialInterface = lines.indexOfFirst { it.trim().equals("[Interface]", ignoreCase = true) }
+        if (initialInterface < 0) return clean
+        val initialPeer = lines.indexOfFirst { it.trim().equals("[Peer]", ignoreCase = true) }
+            .let { if (it < 0) lines.size else it }
+        val toRemove = mutableListOf<Int>()
+        for (i in initialInterface + 1 until initialPeer) {
+            val key = lines[i].substringBefore('=').trim().lowercase()
+            if (key in awgManagedKeys || key == "i1" || key == "i2" || key == "i3" || key == "i4" || key == "i5") {
+                toRemove.add(i)
+            }
+        }
+        toRemove.sortedDescending().forEach { lines.removeAt(it) }
+        val ifaceIndex = lines.indexOfFirst { it.trim().equals("[Interface]", ignoreCase = true) }
+        val block = listOf(
+            "Jc = 4",
+            "Jmin = 40",
+            "Jmax = 70",
+            "S1 = 0",
+            "S2 = 0",
+            "S3 = 0",
+            "S4 = 0",
+            "H1 = 1",
+            "H2 = 2",
+            "H3 = 3",
+            "H4 = 4",
+            "I1 = ${AmneziaPresets.Mimic.QUIC.i1}",
+        )
+        lines.addAll(ifaceIndex + 1, block)
+        return lines.joinToString("\n").trim() + "\n"
     }
 
     fun withEndpoint(raw: String, endpoint: String): String {

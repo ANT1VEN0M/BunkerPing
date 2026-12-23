@@ -34,6 +34,24 @@ object WarpProbe {
     )
     val WARP_PORTS = listOf(880, 2408, 500, 1701, 4500, 443)
 
+    /** Проверенные на практике приоритетные пары edge:port (AmneziaWG и обычный WG). */
+    val PRIORITY_ENDPOINTS = listOf(
+        "188.114.96.1:880",
+        "188.114.96.1:2408",
+        "162.159.192.1:880",
+        "162.159.195.1:880",
+        "162.159.195.1:2408",
+        "162.159.195.1:443",
+        "188.114.96.1:443",
+        "162.159.192.1:2408",
+        "162.159.193.1:880",
+        "188.114.97.1:880",
+        "162.159.195.1:500",
+        "188.114.96.1:500",
+        "162.159.192.2:880",
+        "188.114.98.1:880",
+    )
+
     data class Outcome(
         val host: String,
         val port: Int,
@@ -58,7 +76,8 @@ object WarpProbe {
                 }
             }
         }
-        // Сначала перебираем порты (880 и стандартные), затем все известные WARP-edge.
+        // Приоритетные пары (сначала рабочие 880/2408), затем остальные edge/порты.
+        out.addAll(PRIORITY_ENDPOINTS)
         for (port in WARP_PORTS) {
             for (edge in WARP_EDGES) out.add("$edge:$port")
         }
@@ -116,10 +135,20 @@ object WarpProbe {
         port: Int,
         timeoutMs: Int = 1100,
     ): Outcome = withContext(Dispatchers.IO) {
+        probeBlocking(parsed, host, port, timeoutMs)
+    }
+
+    private fun probeBlocking(
+        parsed: ParsedConfigInfo,
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+    ): Outcome {
+        val iface = parsed.config.`interface`
+        val peer = parsed.config.peers.firstOrNull()
+            ?: return Outcome(host, port, false, error = "Нет peer")
+        var outcome: Outcome? = null
         try {
-            val iface = parsed.config.`interface`
-            val peer = parsed.config.peers.firstOrNull()
-                ?: return@withContext Outcome(host, port, false, error = "Нет peer")
             val privateKey = Key.fromBase64(iface.privateKey).getBytes()
             val peerPub = Key.fromBase64(peer.publicKey).getBytes()
             val sender = SecureRandom().nextInt()
@@ -131,37 +160,135 @@ object WarpProbe {
                 epochSeconds = now / 1000,
                 nanos = ((now % 1000) * 1_000_000).toInt(),
             )
+            val obfuscation = buildObfuscationPackets(iface)
             val address = InetSocketAddress(host, port)
             val started = System.nanoTime()
             DatagramSocket().use { socket ->
-                socket.soTimeout = timeoutMs
                 socket.connect(address)
-                socket.send(DatagramPacket(packet, packet.size, address))
-                val buf = ByteArray(512)
-                val response = DatagramPacket(buf, buf.size)
-                try {
-                    socket.receive(response)
-                } catch (e: SocketTimeoutException) {
-                    return@withContext Outcome(host, port, false, error = "таймаут")
-                }
-                val rtt = (System.nanoTime() - started) / 1_000_000.0
-                if (response.length >= 92 && buf[0].toInt() == 2) {
-                    val receiver = (buf[8].toLong() and 0xFF) or
-                        ((buf[9].toLong() and 0xFF) shl 8) or
-                        ((buf[10].toLong() and 0xFF) shl 16) or
-                        ((buf[11].toLong() and 0xFF) shl 24)
-                    if (receiver.toInt() == sender) {
-                        Outcome(host, port, true, rttMs = rtt)
-                    } else {
-                        Outcome(host, port, false, error = "чужой ответ")
+                fun sendInitiationSequence(sendObfuscation: Boolean) {
+                    if (sendObfuscation) {
+                        obfuscation.forEach { data ->
+                            socket.send(DatagramPacket(data, data.size, address))
+                        }
                     }
-                } else {
-                    Outcome(host, port, false, error = "нет handshake response")
+                    socket.send(DatagramPacket(packet, packet.size, address))
+                }
+                sendInitiationSequence(sendObfuscation = true)
+                val deadline = started + timeoutMs * 1_000_000L
+                var retried = false
+                val buf = ByteArray(512)
+                loop@ while (true) {
+                    val remainingMs = ((deadline - System.nanoTime()) / 1_000_000L).toInt()
+                    if (remainingMs <= 0) {
+                        outcome = Outcome(host, port, false, error = "таймаут")
+                        break@loop
+                    }
+                    socket.soTimeout = minOf(remainingMs, 450)
+                    val response = DatagramPacket(buf, buf.size)
+                    try {
+                        socket.receive(response)
+                    } catch (e: SocketTimeoutException) {
+                        val left = ((deadline - System.nanoTime()) / 1_000_000L).toInt()
+                        if (!retried && left > 200) {
+                            retried = true
+                            sendInitiationSequence(sendObfuscation = false)
+                            continue@loop
+                        }
+                        outcome = Outcome(host, port, false, error = "таймаут")
+                        break@loop
+                    }
+                    val rtt = (System.nanoTime() - started) / 1_000_000.0
+                    if (response.length >= 92 && buf[0].toInt() == 2) {
+                        val receiver = (buf[8].toLong() and 0xFF) or
+                            ((buf[9].toLong() and 0xFF) shl 8) or
+                            ((buf[10].toLong() and 0xFF) shl 16) or
+                            ((buf[11].toLong() and 0xFF) shl 24)
+                        if (receiver.toInt() == sender) {
+                            outcome = Outcome(host, port, true, rttMs = rtt)
+                            break@loop
+                        }
+                    }
+                    // Чужой/шумовой ответ: если время ещё есть, повторим initiation один раз.
+                    if (!retried && System.nanoTime() < deadline - 250_000_000L) {
+                        retried = true
+                        sendInitiationSequence(sendObfuscation = false)
+                        continue@loop
+                    }
+                    outcome = Outcome(host, port, false, error = "нет handshake response")
+                    break@loop
                 }
             }
         } catch (e: Exception) {
-            Outcome(host, port, false, error = e.javaClass.simpleName)
+            outcome = Outcome(host, port, false, error = e.javaClass.simpleName)
         }
+        return outcome ?: Outcome(host, port, false, error = "таймаут")
+    }
+
+    /**
+     * Пакеты, которые native-движок шлёт перед handshake initiation:
+     * I1..I5 (в нашем случае QUIC-пакет из AmneziaPresets) и Jc junk-пакетов.
+     */
+    internal fun buildObfuscationPackets(iface: com.wgtunnel.parser.InterfaceSection): List<ByteArray> {
+        val out = mutableListOf<ByteArray>()
+        val specs = listOf(iface.i1, iface.i2, iface.i3, iface.i4, iface.i5)
+        for (spec in specs) {
+            if (spec.isNullOrBlank()) continue
+            val data = parseObfSpec(spec)
+            if (data.isNotEmpty()) out.add(data)
+        }
+        val count = (iface.jC ?: 0).coerceIn(0, 16)
+        val min = (iface.jMin ?: 40).coerceAtLeast(0)
+        val max = (iface.jMax ?: 70).coerceAtLeast(min)
+        val random = SecureRandom()
+        repeat(count) {
+            val size = if (max > min) min + random.nextInt(max - min) else min
+            val junk = ByteArray(size.coerceIn(1, 1200))
+            random.nextBytes(junk)
+            out.add(junk)
+        }
+        return out
+    }
+
+    internal fun parseObfSpec(spec: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val regex = Regex("<([a-zA-Z]+)(?:\\s+([^>]*))?>")
+        val random = SecureRandom()
+        regex.findAll(spec).forEach { m ->
+            val tag = m.groupValues[1].lowercase()
+            val arg = m.groupValues[2].trim()
+            when (tag) {
+                "b" -> {
+                    val hex = arg.removePrefix("0x").removePrefix("0X").filter { it.isLetterOrDigit() }
+                    if (hex.length >= 2 && hex.length % 2 == 0) {
+                        runCatching {
+                            out.write(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+                        }
+                    }
+                }
+                "r" -> {
+                    val n = arg.toIntOrNull()?.coerceIn(0, 1200) ?: 0
+                    if (n > 0) {
+                        val bytes = ByteArray(n)
+                        random.nextBytes(bytes)
+                        out.write(bytes)
+                    }
+                }
+                "rc", "rd" -> {
+                    val n = arg.toIntOrNull()?.coerceIn(0, 1200) ?: 0
+                    if (n > 0) {
+                        val bytes = ByteArray(n)
+                        if (tag == "rd") {
+                            for (i in 0 until n) bytes[i] = ('0' + random.nextInt(10)).code.toByte()
+                        } else {
+                            val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            for (i in 0 until n) bytes[i] = chars[random.nextInt(chars.length)].code.toByte()
+                        }
+                        out.write(bytes)
+                    }
+                }
+            }
+        }
+        return out.toByteArray()
     }
 }
 

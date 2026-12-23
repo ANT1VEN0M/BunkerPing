@@ -30,6 +30,7 @@ import com.ant1ven0m.bunkerping.core.GameProfile
 import com.ant1ven0m.bunkerping.core.NetworkTester
 import com.ant1ven0m.bunkerping.core.OptimizationResult
 import com.ant1ven0m.bunkerping.core.StoredConfig
+import com.ant1ven0m.bunkerping.core.WarpDiagnostics
 import com.wgtunnel.backend.Tunnel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -286,6 +287,13 @@ class MainActivity : Activity() {
             rowButton("WARP бесплатно", true).apply { setOnClickListener { registerWarp() } },
             rowButton("Удалить").apply { setOnClickListener { deleteSelected() } }
         ))
+        content.addView(buttonRow(
+            rowButton("Диагностика WARP").apply { setOnClickListener { runDiagnostics() } }
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        })
 
         // Результат автоподбора
         content.addView(sectionTitle("Результат автоподбора"))
@@ -582,7 +590,22 @@ class MainActivity : Activity() {
             val res = Core.registerWarp()
             setProgress("")
             res.onSuccess { toast("WARP-конфиг создан: ${it.name}") }
-            res.onFailure { toast(it.message ?: "Ошибка регистрации WARP") }
+            res.onFailure { alert("Не удалось создать WARP", it.message ?: "Ошибка регистрации WARP") }
+        }
+    }
+
+    private fun runDiagnostics() {
+        if (Core.busy.value) return
+        setProgress("Диагностика WARP…")
+        uiScope.launch {
+            val report = runCatching { WarpDiagnostics.run(Core.selectedConfig()) }
+                .getOrElse { "Ошибка диагностики: ${ConfigTools.formatError(it)}" }
+            setProgress("")
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Диагностика WARP")
+                .setMessage(report)
+                .setPositiveButton("OK", null)
+                .show()
         }
     }
 

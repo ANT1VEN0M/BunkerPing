@@ -41,21 +41,51 @@ object Optimizer {
             )
         } else {
             val endpoints = WarpProbe.candidateEndpoints(parsed.endpoint)
-            onProgress("Проверка WARP настоящим рукопожатием: ${endpoints.size} вариантов…")
-            val outcomes = WarpProbe.probeEndpoints(
-                parsed = parsed,
-                endpoints = endpoints,
-                timeoutMs = 1100,
-                parallelism = 8,
-                stopOnFirstSuccess = false,
-                onProgress = { checked, total ->
-                    onProgress("Проверка WARP (handshake): $checked/$total…")
-                },
-            )
+            val rawIsAmnezia = ConfigTools.isAmneziaRaw(base.raw)
+            val awgRaw = if (rawIsAmnezia) base.raw else ConfigTools.withAmneziaObfuscation(base.raw)
+            val awgParsed = if (rawIsAmnezia) parsed else ConfigTools.parse(awgRaw)
+
+            suspend fun outcomesFor(parsedInfo: ParsedConfigInfo, label: String): List<WarpProbe.Outcome> {
+                return WarpProbe.probeEndpoints(
+                    parsed = parsedInfo,
+                    endpoints = endpoints,
+                    timeoutMs = 1000,
+                    parallelism = 10,
+                    stopOnFirstSuccess = false,
+                    onProgress = { checked, total ->
+                        onProgress("Проверка $label (handshake): $checked/$total…")
+                    },
+                )
+            }
+
+            // Сначала проверяем обычный WG, а при отсутствии ответов — AmneziaWG-вариант.
+            var activeRaw = base.raw
+            var method = "WG-handshake"
+            var outcomes: List<WarpProbe.Outcome>
+            if (rawIsAmnezia) {
+                onProgress("Проверка AmneziaWG (handshake): ${endpoints.size} вариантов…")
+                outcomes = outcomesFor(parsed, "AmneziaWG")
+                method = "AmneziaWG-handshake"
+            } else {
+                onProgress("Проверка WARP WG (handshake): ${endpoints.size} вариантов…")
+                outcomes = outcomesFor(parsed, "WG")
+                if (outcomes.none { it.ok }) {
+                    onProgress("Обычный WG не ответил, проверяем AmneziaWG (QUIC I1)…")
+                    val awgOutcomes = outcomesFor(awgParsed, "AmneziaWG")
+                    if (awgOutcomes.any { it.ok }) {
+                        outcomes = awgOutcomes
+                        activeRaw = awgRaw
+                        method = "AmneziaWG-handshake"
+                    } else {
+                        outcomes = outcomes + awgOutcomes
+                    }
+                }
+            }
+
             val working = outcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
             working.take(4).forEach { o ->
                 val endpoint = o.endpoint
-                val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(base.raw, endpoint), 15)
+                val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, endpoint), 15)
                 val rtt = PingResult(
                     target = endpoint,
                     host = o.host,
@@ -65,7 +95,7 @@ object Optimizer {
                     maxMs = o.rttMs,
                     jitterMs = 0.0,
                     lossPct = 0,
-                    method = "WG-handshake",
+                    method = method,
                 )
                 candidates.add(
                     CandidateResult(
@@ -78,10 +108,10 @@ object Optimizer {
                 )
             }
             if (candidates.isEmpty()) {
-                val ep = parsed.endpoint ?: "162.159.195.1:2408"
-                val host = parsed.host ?: "162.159.195.1"
-                val port = parsed.port ?: 2408
-                val failed = outcomes.firstOrNull { it.endpoint == ep }
+                val ep = parsed.endpoint ?: "188.114.96.1:880"
+                val host = parsed.host ?: "188.114.96.1"
+                val port = parsed.port ?: 880
+                val failed = outcomes.firstOrNull { it.endpoint == ep } ?: outcomes.firstOrNull { !it.ok }
                 candidates.add(
                     CandidateResult(
                         endpoint = ep,
@@ -89,10 +119,10 @@ object Optimizer {
                         rtt = PingResult(
                             target = ep, host = host, port = port,
                             avgMs = null, minMs = null, maxMs = null, jitterMs = null,
-                            lossPct = 100, method = "WG-handshake",
+                            lossPct = 100, method = method,
                             error = failed?.error ?: "нет ответа",
                         ),
-                        rawConfig = ConfigTools.withKeepalive(base.raw, 15),
+                        rawConfig = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, ep), 15),
                         name = "${base.name} · auto",
                     )
                 )

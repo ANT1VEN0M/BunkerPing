@@ -58,6 +58,14 @@ object Core {
     @Volatile
     private var activeModel: TunnelModel? = null
 
+    private data class WarpVariant(
+        val label: String,
+        val raw: String,
+        val parsed: ParsedConfigInfo,
+    )
+
+    private data class WarpAttempt(val variant: WarpVariant, val endpoint: String)
+
     private var initialized = false
 
     fun init(context: Context) {
@@ -272,31 +280,77 @@ object Core {
         parsed: ParsedConfigInfo,
         onProgress: (String) -> Unit,
     ): Result<Unit> {
-        val allCandidates = WarpProbe.candidateEndpoints(parsed.endpoint)
-        onProgress("Проверка WARP-рукопожатием…")
-        val probeOutcomes = WarpProbe.probeEndpoints(
-            parsed = parsed,
-            endpoints = allCandidates,
-            timeoutMs = 1000,
-            parallelism = 12,
-            stopOnFirstSuccess = true,
-            maxBatches = 4,
-            onProgress = { checked, total ->
-                onProgress("Проверка WARP-эндпоинтов: $checked/$total…")
-            },
-        )
-        val working = probeOutcomes.filter { it.ok }.sortedBy { it.rttMs ?: Double.MAX_VALUE }
-        val ordered = LinkedHashSet<String>()
-        working.forEach { ordered.add(it.endpoint) }
-        // Если быстрый handshake-probe ничего не нашёл, всё равно пробуем несколько
-        // наиболее вероятных эндпоинтов туннелем (иногда UDP-проба блокируется иначе).
-        allCandidates.take(if (working.isEmpty()) 4 else 6).forEach { ordered.add(it) }
-        val attempts = ordered.take(6)
+        val candidates = WarpProbe.candidateEndpoints(parsed.endpoint)
+        val rawIsAmnezia = ConfigTools.isAmneziaRaw(config.raw)
+        val plainVariant = if (rawIsAmnezia) null else WarpVariant("WG", config.raw, parsed)
+        val awgVariant = if (rawIsAmnezia) {
+            WarpVariant("AmneziaWG", config.raw, parsed)
+        } else {
+            val rawAwg = ConfigTools.withAmneziaObfuscation(config.raw)
+            WarpVariant("AmneziaWG", rawAwg, ConfigTools.parse(rawAwg))
+        }
+
+        suspend fun probeVariant(variant: WarpVariant, maxBatches: Int): List<WarpProbe.Outcome> {
+            onProgress("Проверка ${variant.label} (handshake)…")
+            return WarpProbe.probeEndpoints(
+                parsed = variant.parsed,
+                endpoints = candidates,
+                timeoutMs = 950,
+                parallelism = 12,
+                stopOnFirstSuccess = true,
+                maxBatches = maxBatches,
+                onProgress = { checked, total ->
+                    onProgress("Проверка ${variant.label}: $checked/$total…")
+                },
+            )
+        }
+
+        var plainWorking: List<WarpProbe.Outcome> = emptyList()
+        if (plainVariant != null) {
+            plainWorking = probeVariant(plainVariant, maxBatches = 1)
+        }
+        var awgWorking: List<WarpProbe.Outcome> = emptyList()
+        if (plainVariant == null || plainWorking.none { it.ok }) {
+            awgWorking = probeVariant(awgVariant, maxBatches = 2)
+        }
+
+        val attempts = mutableListOf<WarpAttempt>()
+        fun addAttempt(variant: WarpVariant, endpoint: String) {
+            if (attempts.none { it.variant.label == variant.label && it.endpoint == endpoint }) {
+                attempts.add(WarpAttempt(variant, endpoint))
+            }
+        }
+        fun addWorking(variant: WarpVariant, outcomes: List<WarpProbe.Outcome>) {
+            outcomes.filter { it.ok }
+                .sortedBy { it.rttMs ?: Double.MAX_VALUE }
+                .forEach { addAttempt(variant, it.endpoint) }
+        }
+
+        if (plainVariant != null) addWorking(plainVariant, plainWorking)
+        addWorking(awgVariant, awgWorking)
+
+        val hasWorkingProbe = attempts.isNotEmpty()
+        if (!hasWorkingProbe) {
+            // Быстрый probe не получил ответа: всё равно пробуем туннелем самые вероятные пары.
+            for (ep in WarpProbe.PRIORITY_ENDPOINTS.take(5)) addAttempt(awgVariant, ep)
+            if (plainVariant != null) {
+                for (ep in WarpProbe.PRIORITY_ENDPOINTS.take(2)) addAttempt(plainVariant, ep)
+            }
+        } else {
+            // Страховка: на лучших эндпоинтах пробуем и второй режим (WG/AmneziaWG).
+            val bestEndpoints = attempts.take(3).map { it.endpoint }.distinct()
+            if (plainVariant != null) {
+                for (ep in bestEndpoints) addAttempt(plainVariant, ep)
+            }
+            for (ep in bestEndpoints) addAttempt(awgVariant, ep)
+        }
+        val finalAttempts = attempts.take(8)
         var lastError: String? = null
 
-        for ((index, endpoint) in attempts.withIndex()) {
-            onProgress("WARP ${index + 1}/${attempts.size}: $endpoint…")
-            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(config.raw, endpoint), 15)
+        for ((index, attempt) in finalAttempts.withIndex()) {
+            val endpoint = attempt.endpoint
+            onProgress("WARP ${index + 1}/${finalAttempts.size}: ${attempt.variant.label} $endpoint…")
+            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(attempt.variant.raw, endpoint), 15)
             val start = startTunnel(config, raw)
             if (start.isFailure) {
                 val msg = start.exceptionOrNull()?.message ?: "ошибка запуска"
@@ -308,7 +362,7 @@ object Core {
                 }
                 continue
             }
-            val healthy = awaitHealthy(if (working.isNotEmpty()) 3500 else 3000)
+            val healthy = awaitHealthy(if (hasWorkingProbe) 3500 else 2800)
             if (healthy) {
                 val updated = config.copy(
                     raw = raw,
@@ -320,7 +374,11 @@ object Core {
                 onProgress("")
                 return Result.success(Unit)
             }
-            lastError = "нет рукопожатия"
+            lastError = if (attempt.variant.label == "AmneziaWG") {
+                "AmneziaWG $endpoint — нет рукопожатия"
+            } else {
+                "$endpoint — нет рукопожатия"
+            }
             runCatching { backend.stopAllActiveTunnels() }
         }
         runCatching { backend.stopAllActiveTunnels() }
