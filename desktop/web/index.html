@@ -45,7 +45,7 @@
     padding: 18px;
     margin-bottom: 16px;
   }
-  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); margin: 0 0 14px; font-weight: 600; }
+  .card h2 { font-size: 14px; letter-spacing: 0.2px; color: var(--muted); margin: 0 0 14px; font-weight: 600; }
   .connect {
     display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
     padding: 22px;
@@ -115,7 +115,7 @@
   .services { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
   .service { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #0d0d0d; }
   .service .svc-name { font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
-  .service .svc-status { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .service .svc-status { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); margin-top: 4px; }
   .ok-text { color: var(--green); }
   .bad-text { color: #ff7b88; }
   .result {
@@ -137,10 +137,22 @@
     box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 50;
   }
   .toast.error { border-color: var(--red); color: #ff9aa4; }
-  footer { color: #5c5c5c; font-size: 11.5px; text-align: center; margin-top: 26px; line-height: 1.6; }
-  .ping-big { font-size: 26px; font-weight: 700; margin-top: 10px; }
+  footer { color: #8a8a8a; font-size: 11.5px; text-align: center; margin-top: 26px; line-height: 1.6; }
+  .ping-big { font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 700; margin-top: 10px; }
   .spinner { display: inline-block; width: 13px; height: 13px; border: 2px solid rgba(255,255,255,0.25); border-top-color: #fff; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+
+  :focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  .config:focus-visible { border-color: var(--red); }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      scroll-behavior: auto !important;
+    }
+    .spinner { animation: none; }
+  }
 </style>
 </head>
 <body>
@@ -154,7 +166,7 @@
     </div>
     <div class="brand">
       <h1>BunkerPing</h1>
-      <div class="sub">Desktop <span id="version">0.5.1</span> · <span id="platform">—</span> · локально и без телеметрии</div>
+      <div class="sub">Desktop <span id="version">0.5.2</span> · <span id="platform">—</span> · локально и без телеметрии</div>
     </div>
   </header>
 
@@ -291,7 +303,7 @@
   function applyState(s) {
     if (!s) return;
     state = s;
-    $('version').textContent = s.version || '0.5.1';
+    $('version').textContent = s.version || '0.5.2';
     $('platform').textContent = s.platform || '—';
     renderTunnel();
     renderConfigs();
@@ -378,11 +390,19 @@
       actions.appendChild(del);
       row.appendChild(actions);
 
-      row.onclick = function () {
+      var activate = function () {
         if (busy || c.id === state.selectedId) return;
         api('/api/configs/select', {method: 'POST', body: JSON.stringify({id: c.id})})
           .then(function (r) { applyState(r.state); })
           .catch(function (err) { toast(err.message, true); });
+      };
+      row.onclick = activate;
+      row.tabIndex = 0;
+      row.setAttribute('role', 'button');
+      row.setAttribute('aria-pressed', c.id === state.selectedId ? 'true' : 'false');
+      row.setAttribute('aria-label', (c.name || 'Конфиг') + (c.id === state.selectedId ? ' (выбран)' : ''));
+      row.onkeydown = function (e) {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
       };
       box.appendChild(row);
     });

@@ -264,9 +264,9 @@ class MainActivity : Activity() {
     }
 
     private fun sectionTitle(text: String): TextView = TextView(this).apply {
-        this.text = text.uppercase()
-        style(11.5f, COL_MUTED, true)
-        letterSpacing = 0.16f
+        this.text = text
+        style(13f, COL_MUTED, true)
+        letterSpacing = 0.02f
         setPadding(dp(4), dp(20), 0, dp(8))
     }
 
@@ -332,7 +332,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(COL_TEXT)
             background = rounded(COL_SURFACE, COL_BORDER, 20)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             stateListAnimator = null
             contentDescription = t("more")
             setOnClickListener { showMoreMenu() }
@@ -353,9 +353,9 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
         statusCard.addView(TextView(this).apply {
-            text = t("status").uppercase()
-            style(10f, COL_MUTED, true)
-            letterSpacing = 0.16f
+            text = t("status")
+            style(12f, COL_MUTED, true)
+            letterSpacing = 0.02f
         })
         statusText = TextView(this).apply {
             text = t("disconnected")
@@ -732,7 +732,7 @@ class MainActivity : Activity() {
                         gravity = Gravity.CENTER
                         setTextColor(if (selected) COL_ACCENT else COL_MUTED)
                         background = rounded(COL_SURFACE, COL_BORDER, 12)
-                        layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+                        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                             .apply { marginStart = dp(8) }
                         contentDescription = t("delete_cd")
                         setOnClickListener {
@@ -847,8 +847,8 @@ class MainActivity : Activity() {
         }
         card.addView(TextView(this).apply {
             text = t("result_title")
-            style(10f, COL_MUTED, true)
-            letterSpacing = 0.16f
+            style(12f, COL_MUTED, true)
+            letterSpacing = 0.02f
         })
         card.addView(TextView(this).apply {
             text = t("result_base") + ": ${res.baseName}"
