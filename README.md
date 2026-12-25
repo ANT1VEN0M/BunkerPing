@@ -1,18 +1,25 @@
 # BunkerPing
 
-**Последний опубликованный релиз:** [0.5.2](https://github.com/ANT1VEN0M/BunkerPing/releases/tag/v0.5.2).
-
-- **Desktop:** Windows x64, Linux x64 и Linux ARM64 — готовые сборки находятся в релизе.
-- **Android:** текущий APK в релизе помечен как `debug`. CI умеет собирать подписанный `release` APK, если в GitHub Actions настроены постоянные секреты подписи (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). Без них CI публикует только debug-артефакт; он не заменяет release APK и не гарантирует обновление поверх установленной версии. Важно: debug-вариант использует отдельный package ID `com.ant1ven0m.bunkerping.debug`, а release — `com.ant1ven0m.bunkerping`; это разные приложения. При переходе на release старый debug-вариант можно оставить рядом или удалить вручную после переноса нужных данных. Для последующих обновлений release нужен тот же постоянный keystore.
-
-
 Android-приложение для автоматического подбора и оптимизации WARP / AmneziaWG / WireGuard-конфигов под текущую сеть и игры с низким пингом. Всё работает локально: без аккаунтов, аналитики и телеметрии.
 
 В репозитории также есть **ПК-версия — [BunkerPing Desktop](desktop/)**: один исполняемый файл (Windows / Linux) с локальным чёрно-красным веб-интерфейсом, регистрацией бесплатного WARP, импортом/экспортом `.conf`, шифрованным хранилищем, автоподбором маршрута WireGuard handshake, пингом игровых профилей и подключением через системный WireGuard / `wg-quick` / `awg-quick`.
 
+**Последний опубликованный релиз:** [0.5.2](https://github.com/ANT1VEN0M/BunkerPing/releases/tag/v0.5.2).
+
 ## Скачать
 
 Готовые сборки (Android APK и Desktop для Windows/Linux) публикуются в [GitHub Releases](https://github.com/ANT1VEN0M/BunkerPing/releases).
+
+- **Desktop:** Windows x64, Linux x64 и Linux ARM64 — готовые сборки находятся в релизе.
+- **Android:** текущий APK в релизе помечен как `debug`.
+
+### Android: debug и release
+
+- **Debug** использует package ID `com.ant1ven0m.bunkerping.debug`. Он собирается в CI всегда и не требует секретов подписи.
+- **Release** использует package ID `com.ant1ven0m.bunkerping`. CI собирает и проверяет подписанный release APK, только если в GitHub Actions настроены все четыре постоянных секрета подписи: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
+- Если не задан ни один секрет подписи, release-шаг пропускается. Если задана только часть секретов, CI завершается с ошибкой.
+- Debug и release — разные приложения. При переходе на release старый debug-вариант можно оставить рядом или удалить вручную после переноса нужных данных.
+- Для последующих обновлений release нужен тот же постоянный keystore. `ANDROID_KEYSTORE_BASE64` принимается в стандартном Base64 или Base64URL, с переносами строк и без них.
 
 ## Возможности Android MVP
 

@@ -19,6 +19,25 @@ jobs:
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release signing secrets
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          names=(ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD)
+          configured=0
+          for name in "${names[@]}"; do
+            if [ -n "${!name:-}" ]; then configured=$((configured + 1)); fi
+          done
+          if [ "$configured" -eq 0 ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets are not configured; skipping signed release build."
+          elif [ "$configured" -eq ${#names[@]} ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Incomplete release signing secrets: configure all four signing secrets or none."
+            exit 1
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -32,26 +51,53 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
       - name: Prepare release signing key
-        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' && env.ANDROID_KEYSTORE_PASSWORD != '' && env.ANDROID_KEY_ALIAS != '' && env.ANDROID_KEY_PASSWORD != '' }}
+        if: steps.signing.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           KEYSTORE_PATH="$RUNNER_TEMP/bunkerping-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          test -s "$KEYSTORE_PATH"
+          # Accept standard Base64 and Base64URL, wrapped or unwrapped, with optional padding.
+          ENCODED_KEY="$(printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | tr '_-' '/+')"
+          ENCODED_KEY="${ENCODED_KEY%%=*}"
+          case $(( ${#ENCODED_KEY} % 4 )) in
+            0) ;;
+            2) ENCODED_KEY="${ENCODED_KEY}==" ;;
+            3) ENCODED_KEY="${ENCODED_KEY}=" ;;
+            *)
+              echo "::error::Signing keystore secret is not valid Base64/Base64URL."
+              exit 1
+              ;;
+          esac
+          printf '%s' "$ENCODED_KEY" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH" || { echo "::error::Decoded signing keystore is empty."; exit 1; }
           keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
-          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-          echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
-          echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
       - name: Build signed release APK
-        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' && env.ANDROID_KEYSTORE_PASSWORD != '' && env.ANDROID_KEY_ALIAS != '' && env.ANDROID_KEY_PASSWORD != '' }}
+        if: steps.signing.outputs.enabled == 'true'
         run: ./gradlew assembleRelease --stacktrace
+      - name: Verify signed release APK
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          APK_FILE="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_FILE"
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          "$APKSIGNER" verify --verbose "$APK_FILE"
+          CERTS="$("$APKSIGNER" verify --print-certs "$APK_FILE")"
+          if printf '%s\n' "$CERTS" | grep -qi "CN=Android Debug"; then
+            echo "::error::Release APK was signed with the debug key."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
       - name: Upload signed release APK
-        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' && env.ANDROID_KEYSTORE_PASSWORD != '' && env.ANDROID_KEY_ALIAS != '' && env.ANDROID_KEY_PASSWORD != '' }}
+        if: steps.signing.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: app-release-signed
