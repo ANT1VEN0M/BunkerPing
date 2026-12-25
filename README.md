@@ -71,3 +71,9 @@ Release-сборка подписывается вашим ключом; реп�
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE). Сторонние компоненты — в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## CI и проверки
+
+- Android CI запускает `testDebugUnitTest` перед сборкой debug APK.
+- Desktop CI выполняет `go test ./...`, `go vet ./...` и кросс-компиляцию Windows/Linux.
+- CI подтверждает сборку и автоматические тесты, но не заменяет проверку реального VPN-туннеля на устройстве.
