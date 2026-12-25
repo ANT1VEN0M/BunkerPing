@@ -183,7 +183,7 @@ object WarpApi {
                     appendLine("[Interface]")
                     appendLine("PrivateKey = $privB64")
                     appendLine("Address = $addr")
-                    appendLine("DNS = 1.1.1.1")
+                    appendLine("DNS = 1.1.1.1, 1.0.0.1")
                     appendLine("MTU = 1280")
                     appendLine("Jc = 4")
                     appendLine("Jmin = 40")

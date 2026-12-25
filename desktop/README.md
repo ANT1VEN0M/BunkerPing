@@ -10,15 +10,15 @@
 - **Автоподбор маршрута**: настоящий WireGuard handshake (Noise_IKpsk2) и AmneziaWG handshake по 192 адресам/портам WARP, выбор лучшего эндпоинта, `PersistentKeepalive = 10` и сохранение оптимизированного конфига.
 - **Пинг и игровые профили**: TCP/ICMP-замер RTT, джиттера и потерь; 16 встроенных игровых профилей, создание/редактирование/удаление пользовательских профилей.
 - **Мониторинг сервисов**: Telegram, Instagram, YouTube, Gemini.
-- **Диагностика**: DNS, HTTPS API WARP, TCP/TLS MASQUE (443), UDP-рукопожатие WG/AmneziaWG по приоритетным и случайным адресам.
+- **Диагностика**: DNS, HTTPS API WARP, TCP/TLS MASQUE (443), фактический регион/узел выхода Cloudflare (с предупреждением для Supercell при RU/BY или российском узле), UDP-рукопожатие WG/AmneziaWG по приоритетным и случайным адресам.
 - **Подключение**: системный `wg-quick` / `awg-quick` на Linux/macOS или `wireguard.exe` для Windows. Если WireGuard не установлен или нет прав root, доступен экспорт `.conf` для ручного импорта.
 
 ## Запуск
 
-Готовые сборки приложены к релизу GitHub (`BunkerPing-0.4.0-*.exe` / `BunkerPing-0.4.0-*`).
+Готовые сборки приложены к релизу GitHub (`BunkerPing-0.5.2-*.exe` / `BunkerPing-0.5.2-*`).
 
-- **Windows**: запустите `BunkerPing-0.4.0-windows-amd64.exe`. Откроется браузер с интерфейсом. Для встроенного подключения установите [WireGuard для Windows](https://www.wireguard.com/install/); без него можно экспортировать `.conf` и импортировать в WireGuard вручную.
-- **Linux**: `chmod +x BunkerPing-0.4.0-linux-amd64` и запустите. Для подключения нужны `wireguard-tools` (`wg-quick`) или `amneziawg-tools` (`awg-quick`) и права root (`sudo`). Без них доступен экспорт `.conf`.
+- **Windows**: запустите `BunkerPing-0.5.2-windows-amd64.exe`. Откроется браузер с интерфейсом. Для встроенного подключения установите [WireGuard для Windows](https://www.wireguard.com/install/); без него можно экспортировать `.conf` и импортировать в WireGuard вручную.
+- **Linux**: `chmod +x BunkerPing-0.5.2-linux-amd64` и запустите. Для подключения нужны `wireguard-tools` (`wg-quick`) или `amneziawg-tools` (`awg-quick`) и права root (`sudo`). Без них доступен экспорт `.conf`.
 
 Флаги:
 
@@ -38,15 +38,15 @@
 ```bash
 cd desktop
 go test ./...
-go build -trimpath -ldflags "-s -w" -o BunkerPing-0.4.0 .
+go build -trimpath -ldflags "-s -w" -o BunkerPing-0.5.2 .
 ```
 
 Кросс-компиляция:
 
 ```bash
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.4.0-windows-amd64.exe .
-GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.4.0-linux-amd64 .
-GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.4.0-linux-arm64 .
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.5.2-windows-amd64.exe .
+GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.5.2-linux-amd64 .
+GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o BunkerPing-0.5.2-linux-arm64 .
 ```
 
 ## Безопасность и ограничения

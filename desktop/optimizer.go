@@ -26,7 +26,7 @@ type OptimizeResult struct {
 	Message        string              `json:"message"`
 }
 
-const lowPingBandMs = 12.0
+const lowPingBandMs = 25.0
 
 func optimizeConfig(base StoredConfig, profile GameProfile) OptimizeResult {
 	parsed, err := parseConfig(base.Raw)

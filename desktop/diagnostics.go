@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -34,7 +35,7 @@ func checkHTTPS(host string) string {
 	if err != nil {
 		return "ошибка запроса"
 	}
-	req.Header.Set("User-Agent", "BunkerPing/0.4.0")
+	req.Header.Set("User-Agent", "BunkerPing/0.5.2")
 	client := &http.Client{Timeout: 4 * time.Second}
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -114,6 +115,24 @@ func diagnosticReport(selected *StoredConfig, toolSummary string) string {
 	lines = append(lines, "  162.159.198.2 (RU SNI): "+checkMasqueTLS("162.159.198.2", "yandex.ru"))
 	lines = append(lines, "  162.159.198.1 (офиц. SNI): "+checkMasqueTLS("162.159.198.1", officialMasqueSNI))
 	lines = append(lines, toolSummary)
+	lines = append(lines, "", "Выход в интернет (Cloudflare meta):")
+	if info, err := fetchEgressInfo(3500 * time.Millisecond); err != nil {
+		lines = append(lines, "  нет данных: "+shortNetError(err))
+	} else {
+		lines = append(lines, "  "+info.Short())
+		if info.City != "" {
+			lines = append(lines, "  Город: "+info.City)
+		}
+		if info.ASN != "" || info.Organization != "" {
+			lines = append(lines, "  Сеть: "+strings.TrimSpace(info.ASN+" "+info.Organization))
+		}
+		if info.SupercellBlocked() {
+			lines = append(lines, "  Внимание: регион "+strings.ToUpper(info.Loc)+" — Supercell (Clash of Clans, Clash Royale, Brawl Stars и др.) блокирует РФ/РБ.")
+			lines = append(lines, "  Для входа нужен зарубежный выход: импортируйте WireGuard/AmneziaWG-конфиг сервера вне РФ (VPS).")
+		} else if info.RussianNode() {
+			lines = append(lines, "  Внимание: трафик выходит через российский узел "+strings.ToUpper(info.Colo)+" — пинг в играх может оставаться высоким.")
+		}
+	}
 
 	if selected == nil {
 		lines = append(lines, "", "UDP-проверка: выберите WARP-конфиг (создайте «WARP бесплатно»).")
@@ -146,4 +165,157 @@ func diagnosticReport(selected *StoredConfig, toolSummary string) string {
 	}
 	lines = append(lines, "", fmt.Sprintf("Выбран конфиг: %s (%s)%s", selected.Name, selected.Kind, ep))
 	return strings.Join(lines, "\n")
+}
+
+type egressInfo struct {
+	IP           string
+	Loc          string
+	Colo         string
+	Warp         string
+	City         string
+	ASN          string
+	Organization string
+}
+
+var russianColos = map[string]bool{
+	"DME": true, "SVO": true, "VKO": true, "LED": true, "KJA": true, "SVX": true,
+	"OVB": true, "KZN": true, "ROV": true, "AER": true, "KHV": true, "VVO": true,
+	"UFA": true, "PEE": true, "KGD": true, "MMK": true,
+}
+
+func (e egressInfo) SupercellBlocked() bool {
+	loc := strings.ToUpper(e.Loc)
+	return loc == "RU" || loc == "BY"
+}
+
+// RussianNode сообщает, что трафик выходит через российский узел Cloudflare
+// (даже если loc=FI/DE): из РФ WARP часто выходит через DME, и пинг до игр высокий.
+func (e egressInfo) RussianNode() bool {
+	return e.SupercellBlocked() || russianColos[strings.ToUpper(e.Colo)]
+}
+
+func (e egressInfo) Short() string {
+	loc := strings.ToUpper(e.Loc)
+	if loc == "" {
+		loc = "??"
+	}
+	out := loc
+	if e.Colo != "" {
+		out += " · " + strings.ToUpper(e.Colo)
+	}
+	if e.Warp != "" {
+		out += " · warp=" + e.Warp
+	}
+	return out
+}
+
+// fetchEgressInfo определяет реальный выходной регион и узел Cloudflare.
+// Основной источник — speed.cloudflare.com/meta (country + colo.iata + город),
+// запасной — cdn-cgi/trace. WARP из России/Беларуси часто отдаёт локальный
+// loc=RU/BY или российский colo, поэтому без проверки нельзя обещать низкий пинг
+// и обход геоблока Supercell.
+func fetchEgressInfo(timeout time.Duration) (egressInfo, error) {
+	deadline := time.Now().Add(timeout)
+	type source struct {
+		url     string
+		referer string
+		meta    bool
+	}
+	sources := []source{
+		{"https://speed.cloudflare.com/meta", "https://speed.cloudflare.com", true},
+		{"https://www.cloudflare.com/cdn-cgi/trace", "", false},
+		{"https://1.1.1.1/cdn-cgi/trace", "", false},
+	}
+	var lastErr error
+	for _, src := range sources {
+		remain := time.Until(deadline)
+		if remain < 400*time.Millisecond {
+			break
+		}
+		if remain > 3*time.Second {
+			remain = 3 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), remain)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.url, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "BunkerPing/0.5.2")
+		if src.referer != "" {
+			req.Header.Set("Referer", src.referer)
+		}
+		resp, err := (&http.Client{Timeout: remain}).Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		resp.Body.Close()
+		cancel()
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
+			lastErr = readErr
+			continue
+		}
+		var info egressInfo
+		if src.meta {
+			info = parseEgressMeta(body)
+		} else {
+			info = parseEgressTrace(string(body))
+		}
+		if info.IP != "" || info.Loc != "" || info.Colo != "" {
+			return info, nil
+		}
+		lastErr = fmt.Errorf("пустой ответ")
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("нет ответа")
+	}
+	return egressInfo{}, lastErr
+}
+
+func parseEgressMeta(body []byte) egressInfo {
+	var raw struct {
+		ClientIP       string `json:"clientIp"`
+		Country        string `json:"country"`
+		City           string `json:"city"`
+		Warp           string `json:"warp"`
+		ASN            any    `json:"asn"`
+		ASOrganization string `json:"asOrganization"`
+		Colo           struct {
+			IATA string `json:"iata"`
+			City string `json:"city"`
+		} `json:"colo"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return egressInfo{}
+	}
+	asn := ""
+	switch v := raw.ASN.(type) {
+	case string:
+		asn = v
+	case float64:
+		asn = fmt.Sprintf("%.0f", v)
+	}
+	return egressInfo{
+		IP:           raw.ClientIP,
+		Loc:          raw.Country,
+		Colo:         raw.Colo.IATA,
+		Warp:         raw.Warp,
+		City:         raw.City,
+		ASN:          asn,
+		Organization: raw.ASOrganization,
+	}
+}
+
+func parseEgressTrace(body string) egressInfo {
+	kv := map[string]string{}
+	for _, line := range strings.Split(body, "\n") {
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			kv[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
+		}
+	}
+	return egressInfo{IP: kv["ip"], Loc: kv["loc"], Colo: kv["colo"], Warp: kv["warp"]}
 }

@@ -92,7 +92,7 @@ object Optimizer {
                 val rtt = o.rttMs ?: Double.MAX_VALUE
                 rtt - bestRtt <= LOW_PING_BAND_MS
             }
-            lowPing.take(4).forEach { o ->
+            lowPing.take(6).forEach { o ->
                 val endpoint = o.endpoint
                 val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(activeRaw, endpoint), 10)
                 val rtt = PingResult(
@@ -206,5 +206,5 @@ object Optimizer {
     fun isWarpEdge(host: String): Boolean = WarpProbe.isWarpHost(host)
 
     const val DEFAULT_MASQUE_H2 = "162.159.198.2"
-    private const val LOW_PING_BAND_MS = 12.0
+    private const val LOW_PING_BAND_MS = 25.0
 }

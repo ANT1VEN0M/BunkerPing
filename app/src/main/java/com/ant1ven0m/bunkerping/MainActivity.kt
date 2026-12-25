@@ -42,7 +42,9 @@ import android.widget.TextView
 import android.widget.Toast
 import com.ant1ven0m.bunkerping.core.ConfigTools
 import com.ant1ven0m.bunkerping.core.Core
+import com.ant1ven0m.bunkerping.core.EgressInfo
 import com.ant1ven0m.bunkerping.core.GameProfile
+import com.ant1ven0m.bunkerping.core.GameRouting
 import com.ant1ven0m.bunkerping.core.L10n
 import com.ant1ven0m.bunkerping.core.NetworkTester
 import com.ant1ven0m.bunkerping.core.OptimizationResult
@@ -564,7 +566,8 @@ class MainActivity : Activity() {
             combine(
                 Core.configs, Core.selectedConfigId, Core.vpnState, Core.busy,
                 Core.selectedProfileId, Core.profiles, Core.lastResult, Core.activeName,
-                Core.livePing, Core.splitMode, Core.splitPackages, Core.serviceStatuses
+                Core.livePing, Core.splitMode, Core.splitPackages, Core.serviceStatuses,
+                Core.splitGameDeps, Core.egress
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 StateSnapshot(
@@ -580,6 +583,8 @@ class MainActivity : Activity() {
                     splitMode = values[9] as SplitMode,
                     splitPackages = values[10] as Set<String>,
                     services = values[11] as List<ServiceStatus>,
+                    splitGameDeps = values[12] as Boolean,
+                    egress = values[13] as EgressInfo?,
                 )
             }.collect { render(it) }
         }
@@ -604,6 +609,8 @@ class MainActivity : Activity() {
         val splitMode: SplitMode,
         val splitPackages: Set<String>,
         val services: List<ServiceStatus>,
+        val splitGameDeps: Boolean,
+        val egress: EgressInfo?,
     )
 
     private fun networkLabel(): String {
@@ -654,12 +661,16 @@ class MainActivity : Activity() {
             ) {
                 append(" · ").append(t("reserve"))
             }
+            val egress = s.egress
+            if (s.vpnState is Tunnel.State.Up.Healthy && egress != null && egress.loc.isNotBlank()) {
+                append(" · ").append(t("egress")).append(" ").append(egress.short())
+            }
             val live = s.livePing
             if (s.vpnState is Tunnel.State.Up.Healthy && live?.ok == true) {
                 val ms = live.avgMs ?: 0.0
                 val quality = when {
-                    ms <= 80.0 -> t("q_low")
-                    ms <= 140.0 -> t("q_mid")
+                    ms <= 70.0 -> t("q_low")
+                    ms <= 110.0 -> t("q_mid")
                     else -> t("q_high")
                 }
                 append(" · ").append(t("ping")).append(" ")
@@ -753,7 +764,8 @@ class MainActivity : Activity() {
         routingSummary.text = when (s.splitMode) {
             SplitMode.ALL -> t("routing_all")
             SplitMode.EXCLUDE -> t("excluded", s.splitPackages.size)
-            SplitMode.INCLUDE -> t("included", s.splitPackages.size)
+            SplitMode.INCLUDE -> t("included", s.splitPackages.size) +
+                if (s.splitGameDeps) " · " + t("route_game_deps_short") else ""
         }
 
         // Профили
@@ -1438,6 +1450,16 @@ class MainActivity : Activity() {
         }
         body.addView(group)
 
+        val gameDepsCheck = CheckBox(this).apply {
+            text = t("route_game_deps")
+            textSize = 12.5f
+            setTextColor(COL_TEXT)
+            setPadding(0, dp(4), 0, dp(4))
+            isChecked = Core.splitGameDeps.value
+            visibility = if (initialMode == SplitMode.INCLUDE) View.VISIBLE else View.GONE
+        }
+        body.addView(gameDepsCheck)
+
         data class Row(val row: View, val check: CheckBox, val app: InstalledApp)
         val rows = mutableListOf<Row>()
         var cachedApps: List<InstalledApp> = emptyList()
@@ -1489,6 +1511,7 @@ class MainActivity : Activity() {
         }
         val btnSelectAll = smallChip(t("select_all"))
         val btnClear = smallChip(t("clear"))
+        val btnAddGame = smallChip(t("route_add_game"))
         bulkRow.addView(btnSelectAll.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
@@ -1502,6 +1525,26 @@ class MainActivity : Activity() {
             setOnClickListener {
                 visibleApps().forEach { selected.remove(it.packageName) }
                 refreshChecks()
+            }
+        })
+        bulkRow.addView(btnAddGame.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(8) }
+            setOnClickListener {
+                val profile = Core.selectedProfile()
+                val known = GameRouting.PROFILE_PACKAGES[profile.id].orEmpty()
+                val installed = Core.installedFrom(known + GameRouting.LOGIN_DEPENDENCIES)
+                val gamePackages = installed.filter { it in known }
+                if (gamePackages.isEmpty()) {
+                    toast(t("route_game_missing", profile.name))
+                    return@setOnClickListener
+                }
+                selected.addAll(gamePackages)
+                if (gameDepsCheck.isChecked) {
+                    selected.addAll(GameRouting.loginDependenciesFor(selected.toSet(), installed))
+                }
+                refreshChecks()
+                toast(t("route_game_added", profile.name))
             }
         })
         body.addView(bulkRow)
@@ -1541,6 +1584,7 @@ class MainActivity : Activity() {
             selectedInfo.visibility = if (all) View.GONE else View.VISIBLE
             bulkRow.visibility = if (all) View.GONE else View.VISIBLE
             allHint.visibility = if (all) View.VISIBLE else View.GONE
+            gameDepsCheck.visibility = if (mode == SplitMode.INCLUDE) View.VISIBLE else View.GONE
             if (all) {
                 search.text.clear()
                 applyFilter("")
@@ -1635,7 +1679,7 @@ class MainActivity : Activity() {
                     toast(t("route_choose"))
                     return@setOnClickListener
                 }
-                Core.saveSplitTunnel(mode, selected.toSet())
+                Core.saveSplitTunnel(mode, selected.toSet(), gameDepsCheck.isChecked)
                 dialog.dismiss()
                 if (Core.isVpnUp()) {
                     toast(t("routing_saved_reconnect"))

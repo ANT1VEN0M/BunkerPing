@@ -101,6 +101,57 @@ object WarpProbe {
     fun endpointString(host: String, port: Int): String =
         if (host.contains(':')) "[$host]:$port" else "$host:$port"
 
+    private fun hostPrefixKey(host: String): String {
+        val h = host.trim().removePrefix("[").removeSuffix("]")
+        if (h.contains(':')) return h.substringBeforeLast(':')
+        val parts = h.split('.')
+        return if (parts.size >= 4) parts.take(3).joinToString(".") else h
+    }
+
+    /**
+     * Рабочие эндпоинты для реального замера пинга через туннель:
+     * сначала лучший из каждого /24-префикса (разные маршруты/колокации),
+     * затем остальные хосты из низкого RTT-коридора. Это позволяет найти
+     * маршрут с меньшим пингом именно до игры, а не только до edge.
+     */
+    fun diverseWorkingEndpoints(
+        outcomes: List<Outcome>,
+        limit: Int = 6,
+        bandMs: Double = 90.0,
+    ): List<String> {
+        fun effective(o: Outcome): Double {
+            val base = o.rttMs ?: Double.MAX_VALUE
+            // IPv6-эндпоинт может ответить на handshake, но туннель поверх него
+            // на мобильных сетях часто не поднимается: ставим его после IPv4.
+            return if (o.host.contains(':')) base + IPV6_ORDER_PENALTY_MS else base
+        }
+        val ok = outcomes.filter { it.ok && it.rttMs != null }.sortedBy { effective(it) }
+        if (ok.isEmpty()) return emptyList()
+        val best = effective(ok.first())
+        val near = ok.filter { effective(it) - best <= bandMs }.ifEmpty { ok }
+        val out = LinkedHashSet<String>()
+        val prefixes = HashSet<String>()
+        val hosts = HashSet<String>()
+        for (o in near) {
+            if (out.size >= limit) break
+            if (prefixes.add(hostPrefixKey(o.host))) {
+                out.add(o.endpoint)
+                hosts.add(o.host)
+            }
+        }
+        for (o in near) {
+            if (out.size >= limit) break
+            if (hosts.add(o.host)) out.add(o.endpoint)
+        }
+        for (o in near) {
+            if (out.size >= limit) break
+            out.add(o.endpoint)
+        }
+        return out.toList()
+    }
+
+    private const val IPV6_ORDER_PENALTY_MS = 25.0
+
     /**
      * Хосты для скана: сначала .1 из всех префиксов, затем .2/.3, случайные
      * адреса в /24 (обходят блокировку по конкретному IP) и IPv6.
@@ -178,6 +229,8 @@ object WarpProbe {
     /**
      * Проверяет эндпоинты батчами. При [stopOnFirstSuccess] возвращает батч,
      * в котором нашёлся хотя бы один рабочий endpoint (для быстрого подключения).
+     * [targetWorking] задаёт, сколько рабочих endpoint'ов достаточно собрать,
+     * чтобы остановиться и не сканировать остальные батчи впустую.
      * Иначе проверяет все и возвращает полный список.
      */
     suspend fun probeEndpoints(
@@ -187,10 +240,17 @@ object WarpProbe {
         parallelism: Int = 8,
         stopOnFirstSuccess: Boolean = false,
         maxBatches: Int = Int.MAX_VALUE,
+        targetWorking: Int = 0,
         onProgress: (checked: Int, total: Int) -> Unit = { _, _ -> },
     ): List<Outcome> = withContext(Dispatchers.IO) {
         val results = mutableListOf<Outcome>()
         val batches = endpoints.chunked(parallelism.coerceAtLeast(1))
+        val stopAt = when {
+            targetWorking > 0 -> targetWorking
+            stopOnFirstSuccess -> 1
+            else -> Int.MAX_VALUE
+        }
+        var working = 0
         var batchIndex = 0
         for (chunk in batches) {
             if (batchIndex >= maxBatches) break
@@ -209,9 +269,10 @@ object WarpProbe {
                 }.awaitAll()
             }
             results.addAll(batch)
+            working += batch.count { it.ok }
             batchIndex++
             onProgress(results.size, endpoints.size)
-            if (stopOnFirstSuccess && batch.any { it.ok }) break
+            if (working >= stopAt) break
         }
         results
     }

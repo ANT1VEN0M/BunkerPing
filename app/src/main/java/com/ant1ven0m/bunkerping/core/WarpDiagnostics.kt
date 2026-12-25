@@ -66,11 +66,24 @@ object WarpDiagnostics {
 
         val vpnUp = Core.isVpnUp()
         lines.add("")
+        val egress = Egress.check(3_500)
+        if (egress != null) {
+            lines.add("Выход в интернет (Cloudflare trace): ${egress.short()}")
+            if (egress.isSupercellBlocked) {
+                lines.add("  Внимание: регион ${egress.loc.uppercase()} — Supercell (Clash of Clans, Clash Royale, Brawl Stars и др.) блокирует РФ/РБ.")
+                lines.add("  Для входа нужен зарубежный выход: импортируйте WireGuard/AmneziaWG-конфиг сервера вне РФ (VPS).")
+            }
+        } else {
+            lines.add("Выход в интернет (Cloudflare trace): нет данных")
+        }
         if (vpnUp) {
             val active = Core.activeName.value ?: "VPN"
             lines.add("Связь через активный VPN ($active):")
-            lines.add("  DNS ff.garena.com: ${checkDns("ff.garena.com")}")
+            lines.add("  DNS game.clashofclans.com: ${checkDns("game.clashofclans.com")}")
+            lines.add("  DNS id.supercell.com: ${checkDns("id.supercell.com")}")
             lines.add("  HTTPS cp.cloudflare.com/204: ${checkHttpsUrl("https://cp.cloudflare.com/generate_204")}")
+            lines.add("  TCP game.clashofclans.com:9339: ${checkTcp("game.clashofclans.com", 9339)}")
+            lines.add("  TCP id.supercell.com:443: ${checkTcp("id.supercell.com", 443)}")
             lines.add("  HTTPS ff.garena.com: ${checkHttpsUrl("https://ff.garena.com/")}")
         } else {
             lines.add("VPN выключен: сквозная проверка через туннель не выполнялась.")
@@ -120,6 +133,24 @@ object WarpDiagnostics {
 
     private fun checkHttps(host: String): String =
         checkHttpsUrl("https://$host/v0a2158/reg")
+
+    private fun checkTcp(host: String, port: Int): String {
+        val started = System.nanoTime()
+        return try {
+            java.net.Socket().use { s ->
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(host, port), 3_000)
+            }
+            val ms = (System.nanoTime() - started) / 1_000_000.0
+            "OK, ${"%.0f".format(ms)} мс"
+        } catch (e: Exception) {
+            when (e) {
+                is UnknownHostException -> "DNS не нашёл хост"
+                is SocketTimeoutException -> "таймаут соединения"
+                else -> ConfigTools.formatError(e)
+            }
+        }
+    }
 
     private fun checkHttpsUrl(url: String): String {
         var conn: HttpURLConnection? = null

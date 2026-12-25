@@ -54,16 +54,20 @@ func randomHex(n int) string {
 
 func defaultProfiles() []GameProfile {
 	return []GameProfile{
-		{ID: "freefire", Name: "Free Fire", Targets: []string{"ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443"}},
+		{ID: "freefire", Name: "Free Fire", Targets: []string{"ff.garena.com:443", "ff.garena.com:9339", "1.1.1.1:443", "8.8.8.8:443"}},
 		{ID: "pubgm", Name: "PUBG Mobile", Targets: []string{"www.pubgmobile.com:443", "1.1.1.1:443"}},
 		{ID: "bgmi", Name: "BGMI", Targets: []string{"www.battlegroundsmobileindia.com:443", "1.1.1.1:443"}},
 		{ID: "mlbb", Name: "Mobile Legends", Targets: []string{"www.mobilelegends.com:443", "1.1.1.1:443"}},
 		{ID: "standoff", Name: "Standoff 2", Targets: []string{"standoff2.com:443", "1.1.1.1:443"}},
 		{ID: "codm", Name: "Call of Duty: Mobile", Targets: []string{"www.callofduty.com:443", "1.1.1.1:443"}},
-		{ID: "roblox", Name: "Roblox", Targets: []string{"www.roblox.com:443", "1.1.1.1:443"}},
-		{ID: "brawlstars", Name: "Brawl Stars", Targets: []string{"www.brawlstars.com:443", "1.1.1.1:443"}},
-		{ID: "clashofclans", Name: "Clash of Clans", Targets: []string{"www.clashofclans.com:443", "1.1.1.1:443"}},
-		{ID: "clashroyale", Name: "Clash Royale", Targets: []string{"clashroyale.com:443", "1.1.1.1:443"}},
+		{ID: "roblox", Name: "Roblox", Targets: []string{"www.roblox.com:443", "gamejoin.roblox.com:443", "auth.roblox.com:443", "1.1.1.1:443"}},
+		{ID: "brawlstars", Name: "Brawl Stars", Targets: []string{"game.brawlstarsgame.com:9339", "id.supercell.com:443", "www.brawlstars.com:443", "1.1.1.1:443"}},
+		{ID: "clashofclans", Name: "Clash of Clans", Targets: []string{"game.clashofclans.com:9339", "gamea.clashofclans.com:9339", "id.supercell.com:443", "www.clashofclans.com:443", "1.1.1.1:443"}},
+		{ID: "clashroyale", Name: "Clash Royale", Targets: []string{"game.clashroyaleapp.com:9339", "id.supercell.com:443", "clashroyale.com:443", "1.1.1.1:443"}},
+		{ID: "squadbusters", Name: "Squad Busters", Targets: []string{"game.squadbustersgame.com:9339", "id.supercell.com:443", "squadbustersgame.com:443", "1.1.1.1:443"}},
+		{ID: "hayday", Name: "Hay Day", Targets: []string{"game.haydaygame.com:9339", "id.supercell.com:443", "haydaygame.com:443", "1.1.1.1:443"}},
+		{ID: "boombeach", Name: "Boom Beach", Targets: []string{"game.boombeachgame.com:9339", "id.supercell.com:443", "boombeachgame.com:443", "1.1.1.1:443"}},
+		{ID: "supercellid", Name: "Supercell ID", Targets: []string{"id.supercell.com:443", "1.1.1.1:443"}},
 		{ID: "genshin", Name: "Genshin Impact", Targets: []string{"genshin.hoyoverse.com:443", "1.1.1.1:443"}},
 		{ID: "fortnite", Name: "Fortnite", Targets: []string{"www.epicgames.com:443", "1.1.1.1:443"}},
 		{ID: "wildrift", Name: "Wild Rift", Targets: []string{"wildrift.leagueoflegends.com:443", "1.1.1.1:443"}},
@@ -71,6 +75,47 @@ func defaultProfiles() []GameProfile {
 		{ID: "amongus", Name: "Among Us", Targets: []string{"innersloth.com:443", "1.1.1.1:443"}},
 		{ID: "universal", Name: "Универсальный", Targets: []string{"1.1.1.1:443", "8.8.8.8:443"}},
 	}
+}
+
+// legacyDefaultTargets — старые встроенные цели, которые заменяются новыми
+// игровыми доменами Supercell (порт 9339) и id.supercell.com.
+var legacyDefaultTargets = map[string][]string{
+	"freefire":     {"ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443"},
+	"pubgm":        {"www.pubgmobile.com:443", "1.1.1.1:443"},
+	"bgmi":         {"www.battlegroundsmobileindia.com:443", "1.1.1.1:443"},
+	"mlbb":         {"www.mobilelegends.com:443", "1.1.1.1:443"},
+	"standoff":     {"standoff2.com:443", "1.1.1.1:443"},
+	"codm":         {"www.callofduty.com:443", "1.1.1.1:443"},
+	"roblox":       {"www.roblox.com:443", "1.1.1.1:443"},
+	"brawlstars":   {"www.brawlstars.com:443", "1.1.1.1:443"},
+	"clashofclans": {"www.clashofclans.com:443", "1.1.1.1:443"},
+	"clashroyale":  {"clashroyale.com:443", "1.1.1.1:443"},
+	"genshin":      {"genshin.hoyoverse.com:443", "1.1.1.1:443"},
+	"fortnite":     {"www.epicgames.com:443", "1.1.1.1:443"},
+	"wildrift":     {"wildrift.leagueoflegends.com:443", "1.1.1.1:443"},
+	"arenaofvalor": {"www.arenaofvalor.com:443", "1.1.1.1:443"},
+	"amongus":      {"innersloth.com:443", "1.1.1.1:443"},
+	"universal":    {"1.1.1.1:443", "8.8.8.8:443"},
+}
+
+func sameTargets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isSupercellProfile(id string) bool {
+	switch id {
+	case "clashofclans", "clashroyale", "brawlstars", "squadbusters", "hayday", "boombeach", "supercellid":
+		return true
+	}
+	return false
 }
 
 func defaultProfileIDs() map[string]bool {
@@ -82,11 +127,20 @@ func defaultProfileIDs() map[string]bool {
 }
 
 func mergeProfiles(stored, defaults []GameProfile) []GameProfile {
+	defaultsByID := map[string]GameProfile{}
+	for _, d := range defaults {
+		defaultsByID[d.ID] = d
+	}
 	seen := map[string]bool{}
 	var out []GameProfile
 	for _, p := range stored {
 		if p.ID == "" || len(p.Targets) == 0 || seen[p.ID] {
 			continue
+		}
+		if legacy, ok := legacyDefaultTargets[p.ID]; ok && sameTargets(p.Targets, legacy) {
+			if d, ok := defaultsByID[p.ID]; ok {
+				p = d
+			}
 		}
 		seen[p.ID] = true
 		out = append(out, p)

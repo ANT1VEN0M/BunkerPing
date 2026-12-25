@@ -20,6 +20,9 @@ object WarpMasks {
     private val RU_SNI = listOf(
         "yandex.ru", "ya.ru", "vk.com", "ozon.ru", "mail.ru", "rutube.ru",
         "wildberries.ru", "avito.ru", "gosuslugi.ru", "dzen.ru", "sberbank.ru",
+        "tinkoff.ru", "alfabank.ru", "vtb.ru", "mts.ru", "beeline.ru",
+        "megafon.ru", "2gis.ru", "kinopoisk.ru", "ok.ru", "rambler.ru",
+        "rbc.ru", "lenta.ru", "ria.ru", "sber.ru", "vkvideo.ru",
     )
     private val INITIAL_SALT_V1 = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a".hexToBytes()
     private const val MIN_DATAGRAM = 1200

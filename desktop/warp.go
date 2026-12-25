@@ -231,7 +231,7 @@ func registerWarp(edgeHost string, port int) (StoredConfig, error) {
 	sb.WriteString("[Interface]\n")
 	sb.WriteString("PrivateKey = " + privB64 + "\n")
 	sb.WriteString("Address = " + addr + "\n")
-	sb.WriteString("DNS = 1.1.1.1\n")
+	sb.WriteString("DNS = 1.1.1.1, 1.0.0.1\n")
 	sb.WriteString("MTU = 1280\n")
 	sb.WriteString("Jc = 4\n")
 	sb.WriteString("Jmin = 40\n")

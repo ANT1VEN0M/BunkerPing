@@ -154,7 +154,7 @@
     </div>
     <div class="brand">
       <h1>BunkerPing</h1>
-      <div class="sub">Desktop <span id="version">0.4.0</span> · <span id="platform">—</span> · локально и без телеметрии</div>
+      <div class="sub">Desktop <span id="version">0.5.1</span> · <span id="platform">—</span> · локально и без телеметрии</div>
     </div>
   </header>
 
@@ -291,7 +291,7 @@
   function applyState(s) {
     if (!s) return;
     state = s;
-    $('version').textContent = s.version || '0.4.0';
+    $('version').textContent = s.version || '0.5.1';
     $('platform').textContent = s.platform || '—';
     renderTunnel();
     renderConfigs();

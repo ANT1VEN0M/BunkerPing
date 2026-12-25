@@ -154,6 +154,15 @@ class SecureStore(context: Context) {
         }
     }
 
+    fun loadRouteBook(): RouteBook {
+        val text = prefs.getString(KEY_ROUTE_BOOK, null)?.let { decrypt(it) } ?: return RouteBook()
+        return RouteBook.decode(text)
+    }
+
+    fun saveRouteBook(book: RouteBook) {
+        prefs.edit().putString(KEY_ROUTE_BOOK, encrypt(book.encode())).apply()
+    }
+
     fun loadSplitMode(): SplitMode {
         val raw = prefs.getString(KEY_SPLIT_MODE, null)?.let { decrypt(it) }
         return SplitMode.fromKey(raw)
@@ -179,6 +188,15 @@ class SecureStore(context: Context) {
         prefs.edit().putString(KEY_SPLIT_PACKAGES, encrypt(arr.toString())).apply()
     }
 
+    fun loadSplitGameDeps(): Boolean {
+        val raw = prefs.getString(KEY_SPLIT_GAME_DEPS, null)?.let { decrypt(it) }
+        return raw?.toBooleanStrictOrNull() ?: true
+    }
+
+    fun saveSplitGameDeps(enabled: Boolean) {
+        prefs.edit().putString(KEY_SPLIT_GAME_DEPS, encrypt(enabled.toString())).apply()
+    }
+
     fun loadSelectedConfigId(): String? = prefs.getString(KEY_SELECTED, null)
     fun saveSelectedConfigId(id: String?) {
         prefs.edit().apply {
@@ -201,7 +219,9 @@ class SecureStore(context: Context) {
         private const val KEY_PROFILE = "selected_profile_v1"
         private const val KEY_MASQUE = "masque_account_v1"
         private const val KEY_MASQUE_PLAN = "masque_plan_v1"
+        private const val KEY_ROUTE_BOOK = "route_book_v1"
         private const val KEY_SPLIT_MODE = "split_mode_v1"
         private const val KEY_SPLIT_PACKAGES = "split_packages_v1"
+        private const val KEY_SPLIT_GAME_DEPS = "split_game_deps_v1"
     }
 }

@@ -21,9 +21,13 @@ import java.util.UUID
 
 object Core {
     const val TUNNEL_ID = 1
-    private const val GAME_PING_SWITCH_MS = 130.0
-    private const val HIGH_PING_RESCUE_MS = 200.0
-    private const val PING_RESCUE_COOLDOWN_MS = 180_000L
+    private const val GAME_ROUTE_ATTEMPTS = 8
+    private const val HIGH_PING_RESCUE_MS = RoutePolicy.HIGH_PING_MS
+    private const val PING_RESCUE_COOLDOWN_MS = 120_000L
+    private const val ROUTE_PROBE_PARALLELISM = 32
+    private const val ROUTE_PROBE_BATCHES = 5
+    private const val ROUTE_PROBE_TARGET_WORKING = 14
+    private val MTU_RETRY_STEPS = listOf(1280, 1200)
 
     lateinit var appContext: Context
         private set
@@ -68,6 +72,14 @@ object Core {
     private val _splitPackages = MutableStateFlow<Set<String>>(emptySet())
     val splitPackages: StateFlow<Set<String>> = _splitPackages.asStateFlow()
 
+    /** Автоматически добавлять сервисы входа (Google Play, браузер) в INCLUDE-режиме. */
+    private val _splitGameDeps = MutableStateFlow(true)
+    val splitGameDeps: StateFlow<Boolean> = _splitGameDeps.asStateFlow()
+
+    /** Реальный выходной регион туннеля (Cloudflare trace). */
+    private val _egress = MutableStateFlow<EgressInfo?>(null)
+    val egress: StateFlow<EgressInfo?> = _egress.asStateFlow()
+
     /** Живой пинг до цели выбранного игрового профиля через активный VPN. */
     private val _livePing = MutableStateFlow<PingResult?>(null)
     val livePing: StateFlow<PingResult?> = _livePing.asStateFlow()
@@ -109,6 +121,14 @@ object Core {
 
     private data class WarpAttempt(val variant: WarpVariant, val endpoint: String)
 
+    private data class TunnelEvaluation(
+        val ping: PingResult?,
+        val egress: EgressInfo?,
+        val route: RouteEvaluation,
+    )
+
+    private var routeBook = RouteBook()
+
     private var initialized = false
 
     fun init(context: Context) {
@@ -133,9 +153,11 @@ object Core {
 
         _splitMode.value = store.loadSplitMode()
         _splitPackages.value = store.loadSplitPackages()
+        _splitGameDeps.value = store.loadSplitGameDeps()
 
         provider = AppProvider(appContext) { /* UI обновляется через StateFlow */ }
         networkMonitor = AndroidNetworkMonitor(appContext)
+        routeBook = store.loadRouteBook()
         backend = TunnelBackend(scope, provider, networkMonitor)
 
         scope.launch {
@@ -225,7 +247,7 @@ object Core {
                 unhealthySince = 0L
                 autoHandlingNetwork = true
                 try {
-                    recoverTunnel()
+                    recoverTunnel("Туннель потерян")
                 } finally {
                     autoHandlingNetwork = false
                 }
@@ -239,24 +261,23 @@ object Core {
             while (true) {
                 val healthy = _vpnState.value is Tunnel.State.Up.Healthy && !_busy.value
                 if (healthy) {
-                    val ping = measureGamePing()
+                    val profile = selectedProfile()
+                    val ping = measureGamePing(profile)
                     if (ping != null) _livePing.value = ping
                     val ms = ping?.takeIf { it.ok }?.avgMs
-                    val masqueActive = masqueOwned ||
-                        _activeName.value?.startsWith("WARP MASQUE") == true
                     val now = System.currentTimeMillis()
-                    val canRescue = desiredConnected && !masqueActive &&
+                    val canRescue = desiredConnected &&
                         !autoHandlingNetwork && !_busy.value &&
                         now - lastPingRescueAt > PING_RESCUE_COOLDOWN_MS
                     if (ms != null && ms > HIGH_PING_RESCUE_MS) {
                         highStreak++
-                        if (highStreak >= 3 && canRescue) {
+                        if (highStreak >= 2 && canRescue) {
                             highStreak = 0
                             lastPingRescueAt = now
                             autoHandlingNetwork = true
                             try {
-                                postNotice("Высокий пинг (${"%.0f".format(ms)} мс) — переподбираю маршрут…")
-                                recoverTunnel()
+                                postNotice("Высокий пинг (${"%.0f".format(ms)} мс) — переподбираю маршрут под игру…")
+                                recoverTunnel("Высокий пинг")
                             } finally {
                                 autoHandlingNetwork = false
                             }
@@ -329,11 +350,35 @@ object Core {
         _notice.value = CoreNotice(System.currentTimeMillis(), message)
     }
 
-    /** Сохраняем пользовательские правки профилей, добавляя новые игры из обновления. */
+    /**
+     * Сохраняем пользовательские правки профилей, добавляя новые игры из обновления.
+     * Старые встроенные цели (без игровых доменов/порта 9339) заменяем на новые,
+     * но только если пользователь их не менял.
+     */
     private fun mergeProfiles(stored: List<GameProfile>, defaults: List<GameProfile>): List<GameProfile> {
-        val ids = stored.map { it.id }.toSet()
+        val defaultsById = defaults.associateBy { it.id }
+        val upgraded = stored.map { p ->
+            val legacy = LEGACY_DEFAULT_TARGETS[p.id]
+            val def = defaultsById[p.id]
+            if (legacy != null && def != null && p.targets == legacy) def else p
+        }
+        val ids = upgraded.map { it.id }.toSet()
         val additions = defaults.filterNot { it.id in ids }
-        return if (additions.isEmpty()) stored else stored + additions
+        return if (additions.isEmpty()) upgraded else upgraded + additions
+    }
+
+    private fun installedPackages(candidates: Collection<String>): Set<String> {
+        val pm = appContext.packageManager
+        return candidates.filterTo(mutableSetOf()) { pkg ->
+            runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
+        }
+    }
+
+    /** Пакеты, которые реально попадут в IncludedApplications. */
+    fun effectiveSplitPackages(mode: SplitMode, packages: Set<String>): Set<String> {
+        if (mode != SplitMode.INCLUDE || !_splitGameDeps.value) return packages
+        val deps = GameRouting.loginDependenciesFor(packages, installedPackages(GameRouting.LOGIN_DEPENDENCIES + packages))
+        return packages + deps
     }
 
     private suspend fun handleNetworkChanged() {
@@ -342,13 +387,7 @@ object Core {
         if (isVpnUp()) {
             postNotice("Сеть изменилась — переподключаюсь под ${profile.name}…")
             doDisconnect()
-            if (isWarpConfig(cfg)) {
-                val tuned = optimize(cfg, profile) {}.getOrNull()?.chosenStored
-                val target = tuned ?: selectedConfig() ?: cfg
-                connect(target) {}
-            } else {
-                connect(cfg) {}
-            }
+            connect(cfg) {}
             postNotice(
                 if (isVpnUp()) "Сеть изменилась: переподключено · ${profile.name}"
                 else "Сеть изменилась: не удалось переподключиться"
@@ -367,19 +406,55 @@ object Core {
         }
     }
 
-    /** Быстрый TCP-замер цели игры через текущий туннель (приложение не protected). */
-    private suspend fun measureGamePing(): PingResult? {
-        val targets = selectedProfile().targets
+    /**
+     * TCP-замер цели игры через текущий туннель (приложение не protected).
+     * Три замера усредняются, чтобы случайный всплеск не заставлял выбирать
+     * худший маршрут; учитываются джиттер и потери, проверяем до трёх целей профиля.
+     */
+    private suspend fun measureGamePing(profile: GameProfile = selectedProfile()): PingResult? {
+        val targets = profile.targets
         var last: PingResult? = null
-        for (target in targets.take(2)) {
+        val deadline = System.currentTimeMillis() + 5_500
+        for (target in targets.take(3)) {
+            val remain = deadline - System.currentTimeMillis()
+            if (remain < 600) break
             val (host, port) = NetworkTester.parseTarget(target)
-            val r = withTimeoutOrNull(2_200) { NetworkTester.testTcpHost(host, port, 1) }
+            val r = withTimeoutOrNull(remain) { NetworkTester.testTcpHost(host, port, 3) }
             if (r != null) {
                 last = r
                 if (r.ok) return r
             }
         }
         return last
+    }
+
+    private fun routeNetworkKey(): String =
+        networkMonitor.underlyingKey.value
+            ?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() }
+            ?: "default"
+
+    private fun rememberRoute(profile: GameProfile, endpoint: String, eval: RouteEvaluation) {
+        routeBook.remember(routeNetworkKey(), profile.id, endpoint, eval.scoreMs)
+        runCatching { store.saveRouteBook(routeBook) }
+    }
+
+    private fun forgetRoute(profile: GameProfile, endpoint: String) {
+        routeBook.forget(routeNetworkKey(), profile.id, endpoint)
+        runCatching { store.saveRouteBook(routeBook) }
+    }
+
+    /** Параллельно проверяет реальный выход Cloudflare и пинг до цели игры через туннель. */
+    private suspend fun evaluateTunnel(profile: GameProfile): TunnelEvaluation = coroutineScope {
+        val egressAsync = async { runCatching { Egress.check(4_500) }.getOrNull() }
+        val pingAsync = async { runCatching { measureGamePing(profile) }.getOrNull() }
+        val egress = egressAsync.await()
+        val ping = pingAsync.await()
+        TunnelEvaluation(
+            ping = ping,
+            egress = egress,
+            route = RoutePolicy.evaluate(ping, egress, profile.id),
+        )
     }
 
     /** Переподстраивает конфиг под новую игру и переподключает активный VPN. */
@@ -395,11 +470,7 @@ object Core {
         try {
             postNotice("Переподстройка под ${profile.name}…")
             doDisconnect()
-            val tuned = if (isWarpConfig(cfg)) {
-                runCatching { optimize(cfg, profile, onProgress) }.getOrNull()?.getOrNull()?.chosenStored
-            } else null
-            val target = tuned ?: selectedConfig() ?: cfg
-            val res = connect(target, onProgress)
+            val res = connect(cfg, onProgress)
             if (res.isSuccess) postNotice("Переподключено под ${profile.name}")
             else postNotice("Не удалось переподключиться: ${res.exceptionOrNull()?.message ?: "проверьте сеть"}")
             return res
@@ -434,19 +505,19 @@ object Core {
     }
 
     /** Поднимает упавший туннель: переподбор под игру + подключение. */
-    private suspend fun recoverTunnel() {
+    private suspend fun recoverTunnel(reason: String = "Туннель потерян") {
         val profile = selectedProfile()
         val cfg = selectedConfig()
         if (cfg == null) {
             desiredConnected = false
             return
         }
-        postNotice("Туннель потерян — восстанавливаю (${profile.name}, попытка $reconnectAttempts/3)…")
+        postNotice("$reason — восстанавливаю (${profile.name}, попытка $reconnectAttempts/3)…")
         doDisconnect()
         if (isWarpConfig(cfg)) {
-            val tuned = runCatching { optimize(cfg, profile) {} }.getOrNull()?.getOrNull()?.chosenStored
-            val target = tuned ?: selectedConfig() ?: cfg
-            connect(target) {}
+            // connectWarp сам проверяет кэш маршрута, сканирует новые эндпоинты,
+            // оценивает реальный выход и пинг до игры — optimize здесь только удвоил бы скан.
+            connect(cfg) {}
         } else {
             connect(cfg) {}
         }
@@ -469,12 +540,17 @@ object Core {
         store.saveSelectedConfigId(id)
     }
 
-    fun saveSplitTunnel(mode: SplitMode, packages: Set<String>) {
+    fun saveSplitTunnel(mode: SplitMode, packages: Set<String>, gameDeps: Boolean = _splitGameDeps.value) {
         _splitMode.value = mode
         _splitPackages.value = packages
+        _splitGameDeps.value = gameDeps
         store.saveSplitMode(mode)
         store.saveSplitPackages(packages)
+        store.saveSplitGameDeps(gameDeps)
     }
+
+    /** Установленные на устройстве пакеты из списка кандидатов. */
+    fun installedFrom(candidates: Collection<String>): Set<String> = installedPackages(candidates)
 
     fun selectProfile(id: String) {
         _selectedProfileId.value = id
@@ -607,6 +683,7 @@ object Core {
             if (result.isSuccess) {
                 desiredConnected = true
                 reconnectAttempts = 0
+                scope.launch { refreshEgress() }
             }
             result
         } catch (e: Exception) {
@@ -616,11 +693,27 @@ object Core {
         }
     }
 
+    private suspend fun refreshEgress() {
+        val info = Egress.check() ?: return
+        _egress.value = info
+        val profile = selectedProfile()
+        val supercell = GameRouting.isSupercellProfile(profile.id)
+        when {
+            info.isSupercellBlocked && supercell -> {
+                postNotice(L10n.t("egress_ru_warning", info.loc.uppercase()))
+            }
+            info.isRussianNode && (supercell || profile.id == "roblox") -> {
+                val where = info.colo.uppercase().ifBlank { info.loc.uppercase().ifBlank { "RU" } }
+                postNotice(L10n.t("egress_ru_node_warning", where))
+            }
+        }
+    }
+
     private suspend fun startTunnel(config: StoredConfig, raw: String): Result<Unit> {
         val splitRaw = ConfigTools.applySplitTunnel(
             raw = raw,
             mode = _splitMode.value,
-            packages = _splitPackages.value,
+            packages = effectiveSplitPackages(_splitMode.value, _splitPackages.value),
             selfPackage = appContext.packageName,
         )
         val parsed = ConfigTools.parse(splitRaw)
@@ -667,81 +760,24 @@ object Core {
         parsed: ParsedConfigInfo,
         onProgress: (String) -> Unit,
     ): Result<Unit> {
+        val profile = selectedProfile()
         val allCandidates = WarpProbe.candidateEndpoints(parsed.endpoint)
-        val batchSize = 24
         val rawIsAmnezia = ConfigTools.isAmneziaRaw(config.raw)
         val plainVariant = if (rawIsAmnezia) null else WarpVariant("WG", config.raw, parsed)
         // Каждое подключение получает свежую QUIC-маску с российским SNI:
         // одинаковый I1 у всех установок — лишний признак для DPI.
         val rawAwg = ConfigTools.withAmneziaMask(config.raw, WarpMasks.randomRuQuicI1())
         val awgVariant = WarpVariant("AmneziaWG", rawAwg, ConfigTools.parse(rawAwg))
+        val preferredVariant = plainVariant ?: awgVariant
+        val networkKey = routeNetworkKey()
 
-        suspend fun probeVariant(variant: WarpVariant, maxBatches: Int): List<WarpProbe.Outcome> {
-            onProgress("Проверка ${variant.label} (handshake)…")
-            val subset = allCandidates.take(maxBatches * batchSize)
-            return WarpProbe.probeEndpoints(
-                parsed = variant.parsed,
-                endpoints = subset,
-                timeoutMs = 900,
-                parallelism = batchSize,
-                stopOnFirstSuccess = true,
-                maxBatches = maxBatches,
-                onProgress = { checked, total ->
-                    onProgress("Проверка ${variant.label}: $checked/$total…")
-                },
-            )
+        fun buildRaw(attempt: WarpAttempt, endpoint: String, mtu: Int? = null): String {
+            var raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(attempt.variant.raw, endpoint), 10)
+            if (mtu != null) raw = ConfigTools.withMtu(raw, mtu)
+            return raw
         }
 
-        var plainWorking: List<WarpProbe.Outcome> = emptyList()
-        if (plainVariant != null) {
-            plainWorking = probeVariant(plainVariant, maxBatches = 2)
-        }
-        var awgWorking: List<WarpProbe.Outcome> = emptyList()
-        if (plainVariant == null || plainWorking.none { it.ok }) {
-            // Для AmneziaWG-конфигов это основной путь: 4 батча по 24 адреса
-            // (разные хосты /24, 56 портов, IPv6), ~4 секунды.
-            awgWorking = probeVariant(awgVariant, maxBatches = 4)
-        }
-
-        val attempts = mutableListOf<WarpAttempt>()
-        fun addAttempt(variant: WarpVariant, endpoint: String) {
-            if (attempts.none { it.variant.label == variant.label && it.endpoint == endpoint }) {
-                attempts.add(WarpAttempt(variant, endpoint))
-            }
-        }
-        fun addWorking(variant: WarpVariant, outcomes: List<WarpProbe.Outcome>) {
-            outcomes.filter { it.ok }
-                .sortedBy { it.rttMs ?: Double.MAX_VALUE }
-                .forEach { addAttempt(variant, it.endpoint) }
-        }
-
-        if (plainVariant != null) addWorking(plainVariant, plainWorking)
-        addWorking(awgVariant, awgWorking)
-
-        val hasWorkingProbe = attempts.isNotEmpty()
-        if (!hasWorkingProbe) {
-            // Быстрый probe не получил ответа: всё равно пробуем туннелем несколько
-            // разных пар, включая ещё не проверенные адреса за пределами выборки.
-            val fallback = (WarpProbe.PRIORITY_ENDPOINTS.take(2) + allCandidates.drop(4 * batchSize).take(3))
-                .distinct()
-            for (ep in fallback) addAttempt(awgVariant, ep)
-            if (plainVariant != null) addAttempt(plainVariant, WarpProbe.PRIORITY_ENDPOINTS.first())
-        } else {
-            // Страховка: на лучших эндпоинтах пробуем и второй режим (WG/AmneziaWG).
-            val bestEndpoints = attempts.take(3).map { it.endpoint }.distinct()
-            if (plainVariant != null) {
-                for (ep in bestEndpoints) addAttempt(plainVariant, ep)
-            }
-            for (ep in bestEndpoints) addAttempt(awgVariant, ep)
-        }
-        // При отсутствии рабочих probe ограничиваем UDP-попытки двумя, чтобы быстрее
-        // перейти к MASQUE (TCP 443) — основному пути при блокировке UDP.
-        val maxUdpAttempts = if (hasWorkingProbe) 3 else 2
-        val finalAttempts = attempts.take(maxUdpAttempts)
-        var lastError: String? = null
-
-        suspend fun accept(attempt: WarpAttempt, raw: String, ping: PingResult?): Result<Unit> {
-            val endpoint = attempt.endpoint
+        suspend fun accept(endpoint: String, raw: String, eval: TunnelEvaluation): Result<Unit> {
             val baseName = config.name.substringBefore(" · ").ifBlank { "WARP auto" }
             val updated = config.copy(
                 name = if (config.source == "auto") "$baseName · $endpoint" else config.name,
@@ -751,21 +787,120 @@ object Core {
             )
             updateStoredConfig(updated)
             selectConfig(config.id)
-            if (ping?.ok == true) _livePing.value = ping
+            _egress.value = eval.egress ?: _egress.value
+            if (eval.ping?.ok == true) _livePing.value = eval.ping
+            rememberRoute(profile, endpoint, eval.route)
+            postNotice("Маршрут $endpoint: ${eval.route.summary}")
             onProgress("")
             return Result.success(Unit)
         }
 
-        // Если первый здоровый маршрут даёт высокий пинг до цели игры,
-        // пробуем следующий лучший и оставляем тот, что быстрее в игре.
-        var fallbackAttempt: WarpAttempt? = null
-        var fallbackRaw: String? = null
-        var fallbackPing: PingResult? = null
-        var triedFallbackNext = false
+        var bestAttempt: WarpAttempt? = null
+        var bestRaw: String? = null
+        var bestEval: TunnelEvaluation? = null
+        var lastError: String? = null
+
+        // 1. Сначала проверяем запомненный для этой сети и игры маршрут:
+        // если он всё ещё даёт низкий пинг и хороший выход — не тратим время на скан.
+        val cached = routeBook.top(networkKey, profile.id, limit = 1).firstOrNull()
+        val cachedAttempt = cached?.let { WarpAttempt(preferredVariant, it) }
+        val cachedRaw = cachedAttempt?.let { buildRaw(it, cached ?: "") }
+        if (cached != null && cachedAttempt != null && cachedRaw != null) {
+            onProgress("Проверка сохранённого маршрута $cached…")
+            val start = startTunnel(config, cachedRaw)
+            if (start.isSuccess && awaitHealthy(2300)) {
+                val eval = evaluateTunnel(profile)
+                if (eval.route.acceptable) {
+                    return accept(cached, cachedRaw, eval)
+                }
+                bestAttempt = cachedAttempt
+                bestRaw = cachedRaw
+                bestEval = eval
+                onProgress("Сохранённый маршрут: ${eval.route.summary} — ищу лучше…")
+                runCatching { backend.stopAllActiveTunnels() }
+            } else {
+                forgetRoute(profile, cached)
+                runCatching { backend.stopAllActiveTunnels() }
+            }
+        }
+
+        // 2. Сканируем больше разнообразных эндпоинтов (разные /24, порты, IPv6),
+        // пока не наберём достаточно рабочих адресов или не кончатся батчи.
+        suspend fun probeVariant(variant: WarpVariant, maxBatches: Int): List<WarpProbe.Outcome> {
+            onProgress("Проверка ${variant.label} (handshake)…")
+            val subset = allCandidates.take(maxBatches * ROUTE_PROBE_PARALLELISM)
+            return WarpProbe.probeEndpoints(
+                parsed = variant.parsed,
+                endpoints = subset,
+                timeoutMs = 800,
+                parallelism = ROUTE_PROBE_PARALLELISM,
+                stopOnFirstSuccess = false,
+                maxBatches = maxBatches,
+                targetWorking = ROUTE_PROBE_TARGET_WORKING,
+                onProgress = { checked, total ->
+                    onProgress("Проверка ${variant.label}: $checked/$total…")
+                },
+            )
+        }
+
+        val batches = if (bestAttempt != null) 3 else ROUTE_PROBE_BATCHES
+        var plainWorking: List<WarpProbe.Outcome> = emptyList()
+        if (plainVariant != null) {
+            plainWorking = probeVariant(plainVariant, batches)
+        }
+        var awgWorking: List<WarpProbe.Outcome> = emptyList()
+        if (plainVariant == null || plainWorking.none { it.ok }) {
+            awgWorking = probeVariant(awgVariant, batches)
+        }
+
+        val attempts = mutableListOf<WarpAttempt>()
+        fun addAttempt(variant: WarpVariant, endpoint: String) {
+            val host = ConfigTools.splitEndpoint(endpoint)?.first ?: return
+            if (!WarpProbe.isWarpHost(host)) return
+            if (attempts.none { it.variant.label == variant.label && it.endpoint == endpoint }) {
+                attempts.add(WarpAttempt(variant, endpoint))
+            }
+        }
+        fun addWorking(variant: WarpVariant, outcomes: List<WarpProbe.Outcome>, limit: Int = 6) {
+            WarpProbe.diverseWorkingEndpoints(outcomes, limit = limit)
+                .forEach { addAttempt(variant, it) }
+        }
+
+        val hasWorkingProbe = plainWorking.any { it.ok } || awgWorking.any { it.ok }
+        if (plainVariant != null) addWorking(plainVariant, plainWorking, 8)
+        addWorking(awgVariant, awgWorking, 8)
+        if (!hasWorkingProbe) {
+            // Быстрый probe не получил ответа: всё равно пробуем несколько разных пар,
+            // включая ещё не проверенные адреса за пределами выборки.
+            val fallback = (WarpProbe.PRIORITY_ENDPOINTS.take(3) +
+                allCandidates.drop(4 * ROUTE_PROBE_PARALLELISM).take(4)).distinct()
+            fallback.forEach { addAttempt(awgVariant, it) }
+            if (plainVariant != null) addAttempt(plainVariant, WarpProbe.PRIORITY_ENDPOINTS.first())
+        } else {
+            // Страховка: на лучших эндпоинтах пробуем и второй режим (WG/AmneziaWG).
+            val bestEndpoints = attempts.take(4).map { it.endpoint }.distinct()
+            if (plainVariant != null && awgWorking.isEmpty()) {
+                bestEndpoints.take(2).forEach { addAttempt(awgVariant, it) }
+            }
+            if (plainVariant == null) {
+                bestEndpoints.take(2).forEach { addAttempt(awgVariant, it) }
+            }
+        }
+        // Уже проверенный сохранённый маршрут (хороший или плохой) повторно не гоняем.
+        if (cached != null) attempts.removeAll { it.endpoint == cached }
+        val maxUdpAttempts = when {
+            bestAttempt != null -> 4
+            hasWorkingProbe -> GAME_ROUTE_ATTEMPTS
+            else -> 2
+        }
+        val finalAttempts = attempts.take(maxUdpAttempts)
+
+        // 3. Поднимаем каждый кандидат, измеряем реальный выход Cloudflare и пинг до игры,
+        // оставляем маршрут с лучшим итоговым баллом (пинг + джиттер/потери + штраф за RU/DME).
         for ((index, attempt) in finalAttempts.withIndex()) {
             val endpoint = attempt.endpoint
             onProgress("WARP ${index + 1}/${finalAttempts.size}: ${attempt.variant.label} $endpoint…")
-            val raw = ConfigTools.withKeepalive(ConfigTools.withEndpoint(attempt.variant.raw, endpoint), 10)
+            val raw = buildRaw(attempt, endpoint)
             val start = startTunnel(config, raw)
             if (start.isFailure) {
                 val msg = start.exceptionOrNull()?.message ?: "ошибка запуска"
@@ -777,64 +912,115 @@ object Core {
                 }
                 continue
             }
-            val healthy = awaitHealthy(if (hasWorkingProbe) 3500 else 2800)
-            if (healthy) {
-                val gamePing = measureGamePing()
-                val pingMs = gamePing?.takeIf { it.ok }?.avgMs
-                val highPing = pingMs != null && pingMs > GAME_PING_SWITCH_MS
-                val canTryNext = index < finalAttempts.lastIndex && !triedFallbackNext
-                if (highPing && canTryNext) {
-                    triedFallbackNext = true
-                    if (fallbackAttempt == null || pingMs!! < (fallbackPing?.avgMs ?: Double.MAX_VALUE)) {
-                        fallbackAttempt = attempt
-                        fallbackRaw = raw
-                        fallbackPing = gamePing
-                    }
-                    onProgress("Пинг до игры высокий, пробуем следующий маршрут…")
-                    runCatching { backend.stopAllActiveTunnels() }
-                    continue
+            if (!awaitHealthy(if (hasWorkingProbe) 2300 else 2600)) {
+                lastError = if (attempt.variant.label == "AmneziaWG") {
+                    "AmneziaWG $endpoint — нет рукопожатия"
+                } else {
+                    "$endpoint — нет рукопожатия"
                 }
-                val fallbackPingMs = fallbackPing?.takeIf { it.ok }?.avgMs
-                if (fallbackAttempt != null && fallbackRaw != null &&
-                    (pingMs == null || fallbackPingMs == null || fallbackPingMs < pingMs)
-                ) {
-                    // Возвращаемся на ранее найденный более быстрый для игры маршрут.
-                    runCatching { backend.stopAllActiveTunnels() }
-                    if (startTunnel(config, fallbackRaw).isSuccess && awaitHealthy(2500)) {
-                        return accept(fallbackAttempt, fallbackRaw, fallbackPing)
-                    }
-                }
-                return accept(attempt, raw, gamePing)
+                forgetRoute(profile, endpoint)
+                runCatching { backend.stopAllActiveTunnels() }
+                continue
             }
-            lastError = if (attempt.variant.label == "AmneziaWG") {
-                "AmneziaWG $endpoint — нет рукопожатия"
-            } else {
-                "$endpoint — нет рукопожатия"
+            val eval = evaluateTunnel(profile)
+            if (bestEval == null || eval.route.scoreMs < bestEval!!.route.scoreMs) {
+                bestAttempt = attempt
+                bestRaw = raw
+                bestEval = eval
             }
+            if (eval.route.acceptable) {
+                return accept(endpoint, raw, eval)
+            }
+            val bestLabel = bestEval?.route?.summary?.let { " (лучший: $it)" } ?: ""
+            onProgress("Маршрут $endpoint: ${eval.route.summary}$bestLabel, пробую следующий…")
             runCatching { backend.stopAllActiveTunnels() }
         }
-        // Если пробные следующие маршруты не поднялись, возвращаемся к уже проверенному.
-        if (fallbackAttempt != null && fallbackRaw != null) {
+
+        // 4. Если пинг высокий из-за потерь/джиттера, пробуем уменьшить MTU на лучшем маршруте.
+        if (bestAttempt != null && bestRaw != null && bestEval != null &&
+            bestEval!!.route.scoreMs > RoutePolicy.ACCEPT_SCORE_MS
+        ) {
+            val ping = bestEval!!.ping
+            val needsMtuRetry = (ping?.lossPct ?: 0) > 0 || (ping?.jitterMs ?: 0.0) > 20.0
+            if (needsMtuRetry) {
+                for (mtu in MTU_RETRY_STEPS) {
+                    onProgress("Проверка MTU $mtu на маршруте ${bestAttempt!!.endpoint}…")
+                    val rawMtu = buildRaw(bestAttempt!!, bestAttempt!!.endpoint, mtu)
+                    if (startTunnel(config, rawMtu).isSuccess && awaitHealthy(2300)) {
+                        val eval = evaluateTunnel(profile)
+                        if (eval.route.scoreMs < bestEval!!.route.scoreMs) {
+                            bestRaw = rawMtu
+                            bestEval = eval
+                        }
+                        if (eval.route.acceptable) break
+                    }
+                    runCatching { backend.stopAllActiveTunnels() }
+                }
+            }
+        }
+
+        // 5. Сравниваем UDP WARP с MASQUE (TCP 443 / HTTP/3): MASQUE выглядит как HTTPS
+        // для DPI и может выходить через другой узел Cloudflare с меньшим пингом.
+        val udpBest = bestEval
+        var masqueStoppedForUdp = false
+        if (udpBest == null || udpBest.route.scoreMs > RoutePolicy.ACCEPT_SCORE_MS ||
+            RoutePolicy.routePenaltyMs(profile.id, udpBest.egress) > 0.0
+        ) {
+            if (udpBest != null) {
+                onProgress("Сравниваю UDP WARP (${udpBest.route.summary}) и MASQUE (TCP 443)…")
+            } else {
+                onProgress("UDP WARP недоступен, пробую MASQUE (TCP 443)…")
+            }
             runCatching { backend.stopAllActiveTunnels() }
-            if (startTunnel(config, fallbackRaw).isSuccess && awaitHealthy(2500)) {
-                return accept(fallbackAttempt, fallbackRaw, fallbackPing)
+            delay(250)
+            val masque = connectMasque(onProgress)
+            if (masque.isSuccess) {
+                val mEval = evaluateTunnel(profile)
+                if (udpBest == null || mEval.route.scoreMs < udpBest.route.scoreMs) {
+                    selectConfig(config.id)
+                    _egress.value = mEval.egress ?: _egress.value
+                    if (mEval.ping?.ok == true) _livePing.value = mEval.ping
+                    postNotice("MASQUE: ${mEval.route.summary}")
+                    onProgress("")
+                    return Result.success(Unit)
+                }
+                onProgress("UDP WARP быстрее (${udpBest.route.summary}) — возвращаюсь на него…")
+                MasqueController.stopAndWait()
+                masqueOwned = false
+                masqueStoppedForUdp = true
+                _vpnState.value = Tunnel.State.Down
+                _activeName.value = null
+            } else {
+                lastError = masque.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: lastError
+            }
+        }
+
+        // 6. Возвращаемся на лучший UDP-маршрут, если он был найден.
+        if (bestAttempt != null && bestRaw != null && bestEval != null) {
+            runCatching { backend.stopAllActiveTunnels() }
+            if (startTunnel(config, bestRaw!!).isSuccess && awaitHealthy(2500)) {
+                return accept(bestAttempt!!.endpoint, bestRaw!!, bestEval!!)
+            }
+        }
+        // Если MASQUE подключался, но мы его остановили ради более быстрого UDP,
+        // а UDP вернуть не удалось — поднимаем MASQUE обратно.
+        if (masqueStoppedForUdp || MasqueRuntime.phase.value != MasquePhase.IDLE) {
+            val again = connectMasque(onProgress)
+            if (again.isSuccess) {
+                val mEval = evaluateTunnel(profile)
+                selectConfig(config.id)
+                _egress.value = mEval.egress ?: _egress.value
+                if (mEval.ping?.ok == true) _livePing.value = mEval.ping
+                postNotice("MASQUE: ${mEval.route.summary}")
+                onProgress("")
+                return Result.success(Unit)
             }
         }
         runCatching { backend.stopAllActiveTunnels() }
         activeModel = null
-        val udpSuffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
-        onProgress("UDP WARP недоступен, пробуем MASQUE (TCP 443)…")
-        delay(350)
-        val masque = connectMasque(onProgress)
-        if (masque.isSuccess) {
-            selectConfig(config.id)
-            onProgress("")
-            return Result.success(Unit)
-        }
-        val masqueError = masque.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
-            ?: "MASQUE не подключился"
+        val detail = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
         return Result.failure(IllegalStateException(
-            "WARP не ответил на UDP-рукопожатие$udpSuffix. $masqueError. " +
+            "WARP не ответил на UDP-рукопожатие$detail. MASQUE не подключился. " +
                 "Нажмите «Диагностика WARP» и проверьте сеть или переключите Wi-Fi/мобильный интернет."
         ))
     }
@@ -888,6 +1074,7 @@ object Core {
                 if (res.isSuccess) {
                     desiredConnected = true
                     reconnectAttempts = 0
+                    scope.launch { refreshEgress() }
                 }
                 res
             } catch (e: Exception) {
@@ -921,6 +1108,7 @@ object Core {
             _vpnState.value = Tunnel.State.Down
             _activeName.value = null
             _livePing.value = null
+            _egress.value = null
             result
         } catch (e: Exception) {
             Result.failure(IllegalStateException(ConfigTools.formatError(e)))
@@ -949,21 +1137,44 @@ object Core {
     }
 
     fun defaultProfiles(): List<GameProfile> = listOf(
-        GameProfile("freefire", "Free Fire", listOf("ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443")),
+        GameProfile("freefire", "Free Fire", listOf("ff.garena.com:443", "ff.garena.com:9339", "1.1.1.1:443", "8.8.8.8:443")),
         GameProfile("pubgm", "PUBG Mobile", listOf("www.pubgmobile.com:443", "1.1.1.1:443")),
         GameProfile("bgmi", "BGMI", listOf("www.battlegroundsmobileindia.com:443", "1.1.1.1:443")),
         GameProfile("mlbb", "Mobile Legends", listOf("www.mobilelegends.com:443", "1.1.1.1:443")),
         GameProfile("standoff", "Standoff 2", listOf("standoff2.com:443", "1.1.1.1:443")),
         GameProfile("codm", "Call of Duty: Mobile", listOf("www.callofduty.com:443", "1.1.1.1:443")),
-        GameProfile("roblox", "Roblox", listOf("www.roblox.com:443", "1.1.1.1:443")),
-        GameProfile("brawlstars", "Brawl Stars", listOf("www.brawlstars.com:443", "1.1.1.1:443")),
-        GameProfile("clashofclans", "Clash of Clans", listOf("www.clashofclans.com:443", "1.1.1.1:443")),
-        GameProfile("clashroyale", "Clash Royale", listOf("clashroyale.com:443", "1.1.1.1:443")),
+        GameProfile("roblox", "Roblox", listOf("www.roblox.com:443", "gamejoin.roblox.com:443", "auth.roblox.com:443", "1.1.1.1:443")),
+        GameProfile("brawlstars", "Brawl Stars", listOf("game.brawlstarsgame.com:9339", "id.supercell.com:443", "www.brawlstars.com:443", "1.1.1.1:443")),
+        GameProfile("clashofclans", "Clash of Clans", listOf("game.clashofclans.com:9339", "gamea.clashofclans.com:9339", "id.supercell.com:443", "www.clashofclans.com:443", "1.1.1.1:443")),
+        GameProfile("clashroyale", "Clash Royale", listOf("game.clashroyaleapp.com:9339", "id.supercell.com:443", "clashroyale.com:443", "1.1.1.1:443")),
+        GameProfile("squadbusters", "Squad Busters", listOf("game.squadbustersgame.com:9339", "id.supercell.com:443", "squadbustersgame.com:443", "1.1.1.1:443")),
+        GameProfile("hayday", "Hay Day", listOf("game.haydaygame.com:9339", "id.supercell.com:443", "haydaygame.com:443", "1.1.1.1:443")),
+        GameProfile("boombeach", "Boom Beach", listOf("game.boombeachgame.com:9339", "id.supercell.com:443", "boombeachgame.com:443", "1.1.1.1:443")),
+        GameProfile("supercellid", "Supercell ID", listOf("id.supercell.com:443", "1.1.1.1:443")),
         GameProfile("genshin", "Genshin Impact", listOf("genshin.hoyoverse.com:443", "1.1.1.1:443")),
         GameProfile("fortnite", "Fortnite", listOf("www.epicgames.com:443", "1.1.1.1:443")),
         GameProfile("wildrift", "Wild Rift", listOf("wildrift.leagueoflegends.com:443", "1.1.1.1:443")),
         GameProfile("arenaofvalor", "Arena of Valor", listOf("www.arenaofvalor.com:443", "1.1.1.1:443")),
         GameProfile("amongus", "Among Us", listOf("innersloth.com:443", "1.1.1.1:443")),
         GameProfile("universal", "Универсальный", listOf("1.1.1.1:443", "8.8.8.8:443")),
+    )
+
+    private val LEGACY_DEFAULT_TARGETS: Map<String, List<String>> = mapOf(
+        "freefire" to listOf("ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443"),
+        "pubgm" to listOf("www.pubgmobile.com:443", "1.1.1.1:443"),
+        "bgmi" to listOf("www.battlegroundsmobileindia.com:443", "1.1.1.1:443"),
+        "mlbb" to listOf("www.mobilelegends.com:443", "1.1.1.1:443"),
+        "standoff" to listOf("standoff2.com:443", "1.1.1.1:443"),
+        "codm" to listOf("www.callofduty.com:443", "1.1.1.1:443"),
+        "roblox" to listOf("www.roblox.com:443", "1.1.1.1:443"),
+        "brawlstars" to listOf("www.brawlstars.com:443", "1.1.1.1:443"),
+        "clashofclans" to listOf("www.clashofclans.com:443", "1.1.1.1:443"),
+        "clashroyale" to listOf("clashroyale.com:443", "1.1.1.1:443"),
+        "genshin" to listOf("genshin.hoyoverse.com:443", "1.1.1.1:443"),
+        "fortnite" to listOf("www.epicgames.com:443", "1.1.1.1:443"),
+        "wildrift" to listOf("wildrift.leagueoflegends.com:443", "1.1.1.1:443"),
+        "arenaofvalor" to listOf("www.arenaofvalor.com:443", "1.1.1.1:443"),
+        "amongus" to listOf("innersloth.com:443", "1.1.1.1:443"),
+        "universal" to listOf("1.1.1.1:443", "8.8.8.8:443"),
     )
 }

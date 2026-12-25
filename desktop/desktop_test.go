@@ -439,3 +439,78 @@ func TestRandomHelpers(t *testing.T) {
 		t.Fatalf("expected I1 + 3 junk packets, got %d", len(pkts))
 	}
 }
+
+func TestProfileLegacyUpgradeAndSupercellTargets(t *testing.T) {
+	defaults := defaultProfiles()
+	legacy := []GameProfile{
+		{ID: "clashofclans", Name: "Clash of Clans", Targets: []string{"www.clashofclans.com:443", "1.1.1.1:443"}},
+		{ID: "freefire", Name: "Free Fire", Targets: []string{"ff.garena.com:443", "1.1.1.1:443", "8.8.8.8:443"}},
+		{ID: "custom", Name: "Мой", Targets: []string{"example.com:443"}},
+	}
+	merged := mergeProfiles(legacy, defaults)
+	byID := map[string]GameProfile{}
+	for _, p := range merged {
+		byID[p.ID] = p
+	}
+	coc := byID["clashofclans"]
+	foundGame := false
+	foundID := false
+	for _, target := range coc.Targets {
+		if target == "game.clashofclans.com:9339" {
+			foundGame = true
+		}
+		if target == "id.supercell.com:443" {
+			foundID = true
+		}
+	}
+	if !foundGame || !foundID {
+		t.Fatalf("legacy clashofclans not upgraded: %v", coc.Targets)
+	}
+	if byID["custom"].Name != "Мой" {
+		t.Fatal("custom profile must be preserved")
+	}
+	if _, ok := byID["supercellid"]; !ok {
+		t.Fatal("new supercellid profile missing")
+	}
+	if !isSupercellProfile("clashofclans") || isSupercellProfile("freefire") {
+		t.Fatal("supercell profile detection broken")
+	}
+	// Пользовательскую правку встроенного профиля не перезаписываем.
+	customized := []GameProfile{{ID: "clashofclans", Name: "Clash of Clans", Targets: []string{"example.com:443"}}}
+	merged2 := mergeProfiles(customized, defaults)
+	if merged2[0].Targets[0] != "example.com:443" {
+		t.Fatal("customized built-in profile overwritten")
+	}
+}
+
+func TestEgressMetaParsing(t *testing.T) {
+	body := []byte(`{"clientIp":"203.0.113.7","asOrganization":"Cloudflare WARP","asn":13335,"country":"FI","city":"Helsinki","colo":{"iata":"ARN"},"warp":"on"}`)
+	info := parseEgressMeta(body)
+	if info.IP != "203.0.113.7" || info.Loc != "FI" || info.Colo != "ARN" || info.City != "Helsinki" || info.ASN != "13335" || info.Organization != "Cloudflare WARP" {
+		t.Fatalf("unexpected meta egress: %+v", info)
+	}
+	if info.SupercellBlocked() || info.RussianNode() {
+		t.Fatal("FI/ARN must not be flagged as Russian")
+	}
+	ru := parseEgressMeta([]byte(`{"clientIp":"1.2.3.4","country":"FI","colo":{"iata":"DME"}}`))
+	if !ru.RussianNode() || ru.SupercellBlocked() {
+		t.Fatalf("FI/DME must be Russian node but not Supercell blocked: %+v", ru)
+	}
+}
+
+func TestEgressTraceParsing(t *testing.T) {
+	body := "fl=1\nh=www.cloudflare.com\nip=203.0.113.7\nts=1\nvisit_scheme=https\nuag=x\ncolo=DME\nsliver=none\nhttp=http/2\nloc=RU\ntls=TLSv1.3\nsni=plaintext\nwarp=on\n"
+	info := parseEgressTrace(body)
+	if info.Loc != "RU" || info.Colo != "DME" || info.Warp != "on" || info.IP != "203.0.113.7" {
+		t.Fatalf("unexpected egress: %+v", info)
+	}
+	if !info.SupercellBlocked() {
+		t.Fatal("RU must be flagged as Supercell blocked")
+	}
+	if got := info.Short(); got != "RU · DME · warp=on" {
+		t.Fatalf("unexpected short: %q", got)
+	}
+	if parseEgressTrace("loc=DE\ncolo=FRA\n").SupercellBlocked() {
+		t.Fatal("DE must not be flagged")
+	}
+}

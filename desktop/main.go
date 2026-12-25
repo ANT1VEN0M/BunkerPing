@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const appVersion = "0.4.0"
+const appVersion = "0.5.2"
 
 func defaultDataDir() string {
 	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
