@@ -92,13 +92,13 @@ jobs:
             echo "::error::Release APK was signed with the debug key."
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
       - name: Upload signed release APK
         if: steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: app-release-signed
           path: app/build/outputs/apk/release/app-release.apk

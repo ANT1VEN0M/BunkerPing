@@ -34,7 +34,7 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/BunkerPing-windows-amd64.exe .
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/BunkerPing-linux-amd64 .
           GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/BunkerPing-linux-arm64 .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bunkerping-desktop
           path: desktop/dist/*
