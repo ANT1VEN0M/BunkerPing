@@ -3,7 +3,7 @@
 **Последний опубликованный релиз:** [0.5.2](https://github.com/ANT1VEN0M/BunkerPing/releases/tag/v0.5.2).
 
 - **Desktop:** Windows x64, Linux x64 и Linux ARM64 — готовые сборки находятся в релизе.
-- **Android:** APK в релизе помечен как `debug`; для установки поверх предыдущей версии нужна отдельная release-сборка с постоянной подписью.
+- **Android:** текущий APK в релизе помечен как `debug`. CI умеет собирать подписанный `release` APK, если в GitHub Actions настроены постоянные секреты подписи (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). Без них CI публикует только debug-артефакт; он не заменяет release APK и не гарантирует обновление поверх установленной версии.
 
 
 Android-приложение для автоматического подбора и оптимизации WARP / AmneziaWG / WireGuard-конфигов под текущую сеть и игры с низким пингом. Всё работает локально: без аккаунтов, аналитики и телеметрии.
